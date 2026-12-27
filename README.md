@@ -2,6 +2,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/paperhako.svg)](https://crates.io/crates/paperhako)
 [![Docs.rs](https://docs.rs/paperhako/badge.svg)](https://docs.rs/paperhako)
+[![MSRV](https://img.shields.io/crates/msrv/paperhako.svg)](https://crates.io/crates/paperhako)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
 Lightweight pure-Rust CPU and WebAssembly inference for small neural networks.

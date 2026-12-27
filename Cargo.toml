@@ -2,6 +2,7 @@
 name = "paperhako"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 description = "Lightweight pure-Rust CPU and WebAssembly inference for small neural networks"
 repository = "https://github.com/tsubaki39/paperhako"
