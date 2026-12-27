@@ -24,7 +24,7 @@ fn buffer<T: Default + Clone>(len: usize) -> Option<Vec<T>> {
 impl Model {
     fn new(kind: u32, rows: usize, cols: usize) -> Option<Self> {
         let dtype = DType::try_from(kind).ok()?;
-        let len = dtype.byte_len(rows, cols).ok()?;
+        let len = dtype.byte_len([rows, cols]).ok()?;
         rows.checked_mul(cols)?;
         Some(Self {
             dtype,
@@ -36,8 +36,8 @@ impl Model {
 
     fn run(&mut self, probabilities: bool) -> paperhako::Result<()> {
         let n = self.output.len();
-        let matrix = Matrix::from_bytes(&self.weights, self.dtype, n, self.input.len())?;
-        Linear::new(matrix).forward_one(&self.input, &mut self.output)?;
+        let matrix = Matrix::from_bytes(&self.weights, [n, self.input.len()], self.dtype)?;
+        Linear::new(matrix).forward_one_into(&self.input, &mut self.output)?;
         if probabilities {
             ops::softmax(&mut self.output, n)?;
         }

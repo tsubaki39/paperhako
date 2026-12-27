@@ -1,18 +1,39 @@
-use crate::error::{check_len, product, zeros};
+use crate::error::{check_len, check_min_len, product, zeros};
 use crate::{DType, Error, Result, Tensor, ThreadPool, kernels, ops};
 use core::fmt;
 use zerocopy::IntoBytes;
 
+/// Visibility of key positions when computing attention.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum AttentionMask<'a> {
+    /// All queries see all keys.
     #[default]
     None,
+    /// Align the final query with the final key. Each query sees its own
+    /// position and all earlier positions.
     Causal,
+    /// Add a bias broadcastable to `[query_heads, queries, keys]` before
+    /// softmax. Use `f32::NEG_INFINITY` to mask an entry.
     Additive(Tensor<'a>),
 }
 
-// Token-major layout: [tokens, heads, head_dim]. Adjacent query heads
-// share a KV head when query_heads > kv_heads.
+/// Scaled dot-product attention on token-major `[tokens, heads, head_dim]` data.
+///
+/// Use [`Self::new`] for multi-head attention and [`Self::grouped`] to share
+/// keys and values across query heads. For incremental decoding, create
+/// a [`KvCache`] with [`Self::cache`].
+///
+/// ```
+/// use paperhako::nn::{Attention, AttentionMask};
+///
+/// let attention = Attention::new(1, 2)?;
+/// // Equal scores give equal weight to every visible token.
+/// let out = attention.forward(
+///     &[0.; 4], &[0.; 4], &[2., 4., 6., 8.], AttentionMask::Causal,
+/// )?;
+/// assert_eq!(out, [2., 4., 4., 6.]);
+/// # Ok::<(), paperhako::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct Attention {
     query_heads: usize,
@@ -22,7 +43,23 @@ pub struct Attention {
 }
 
 impl Attention {
-    pub fn new(query_heads: usize, kv_heads: usize, head_dim: usize) -> Result<Self> {
+    /// Creates one key/value head per query head with scale `1 / sqrt(head_dim)`.
+    ///
+    /// Both arguments must be positive and their product must fit in `usize`.
+    pub fn new(heads: usize, head_dim: usize) -> Result<Self> {
+        Self::grouped(heads, heads, head_dim)
+    }
+
+    /// Creates grouped-query attention with scale `1 / sqrt(head_dim)`.
+    ///
+    /// Each consecutive group of `query_heads / kv_heads` query heads
+    /// shares one key/value head. Set `kv_heads` to one for multi-query attention.
+    ///
+    /// # Errors
+    ///
+    /// All dimensions must be positive, `kv_heads` must divide `query_heads`,
+    /// and the query width must fit in `usize`.
+    pub fn grouped(query_heads: usize, kv_heads: usize, head_dim: usize) -> Result<Self> {
         if kv_heads == 0
             || query_heads == 0
             || head_dim == 0
@@ -39,6 +76,7 @@ impl Attention {
         })
     }
 
+    /// Replaces the score multiplier, rejecting non-finite values.
     pub fn with_scale(mut self, scale: f32) -> Result<Self> {
         if !scale.is_finite() {
             return Err(Error::Invalid("attention scale must be finite"));
@@ -47,34 +85,44 @@ impl Attention {
         Ok(self)
     }
 
+    /// Number of query heads per token.
     pub fn query_heads(self) -> usize {
         self.query_heads
     }
 
+    /// Number of key/value heads per token.
     pub fn kv_heads(self) -> usize {
         self.kv_heads
     }
 
+    /// Number of values per head.
     pub fn head_dim(self) -> usize {
         self.head_dim
     }
 
+    /// Multiplier applied to each query-key dot product before masking.
     pub fn scale(self) -> f32 {
         self.scale
     }
 
+    /// Number of query or output values per token.
     pub fn query_width(self) -> usize {
         self.query_heads * self.head_dim
     }
 
+    /// Number of key values per token, also the width of one value row.
     pub fn kv_width(self) -> usize {
         self.kv_heads * self.head_dim
     }
 
+    /// Allocates an empty `f32` cache for a positive number of tokens.
     pub fn cache(self, capacity: usize) -> Result<KvCache> {
         self.cache_with_dtype(capacity, DType::F32)
     }
 
+    /// Required bytes for keys, values and a reusable row of `f32` scores.
+    ///
+    /// Fails for a zero capacity, a quantized dtype or size overflow.
     pub fn cache_bytes(self, capacity: usize, dtype: DType) -> Result<usize> {
         if capacity == 0 {
             return Err(Error::Shape);
@@ -90,6 +138,9 @@ impl Attention {
         product(capacity, bytes)
     }
 
+    /// Allocates an empty sliding window of `F32`, `F16` or `BF16` entries.
+    ///
+    /// Fails if [`Self::cache_bytes`] rejects the parameters or allocation fails.
     pub fn cache_with_dtype(self, capacity: usize, dtype: DType) -> Result<KvCache> {
         let bytes = self.cache_bytes(capacity, dtype)?;
         Ok(KvCache {
@@ -103,7 +154,33 @@ impl Attention {
         })
     }
 
+    /// Computes attention, allocating scores and a result shaped like `query`.
+    ///
+    /// # Errors
+    ///
+    /// Query rows must have [`Self::query_width`] elements. Keys and values
+    /// must have the same positive number of rows of width [`Self::kv_width`].
+    /// A causal mask requires at least as many keys as queries. An additive
+    /// mask must broadcast to the score shape. Allocation can fail.
     pub fn forward(
+        self,
+        query: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        mask: AttentionMask<'_>,
+    ) -> Result<Vec<f32>> {
+        let mask = self.validate(query, keys, values, mask)?;
+        let mut out = zeros(query.len())?;
+        let mut scores = zeros(keys.len() / self.kv_width())?;
+        self.compute(query, keys, values, mask, &mut out, &mut scores);
+        Ok(out)
+    }
+
+    /// Computes [`Self::forward`] with reusable buffers.
+    ///
+    /// In addition to the input and mask checks, `out` must match the
+    /// query length and `scores` must hold at least one `f32` per key token.
+    pub fn forward_into(
         self,
         query: &[f32],
         keys: &[f32],
@@ -112,9 +189,24 @@ impl Attention {
         out: &mut [f32],
         scores: &mut [f32],
     ) -> Result<()> {
+        check_len(out.len(), query.len())?;
+        let mask = self.validate(query, keys, values, mask)?;
+        let nk = keys.len() / self.kv_width();
+        check_min_len(scores.len(), nk)?;
+        self.compute(query, keys, values, mask, out, &mut scores[..nk]);
+        Ok(())
+    }
+
+    // Validate and expand the mask before allocating or writing any output.
+    fn validate<'m>(
+        self,
+        query: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        mask: AttentionMask<'m>,
+    ) -> Result<AttentionMask<'m>> {
         let q_width = self.query_width();
         let kv_width = self.kv_width();
-        check_len(out.len(), query.len())?;
         check_len(values.len(), keys.len())?;
         if !query.len().is_multiple_of(q_width)
             || keys.is_empty()
@@ -124,38 +216,47 @@ impl Attention {
         }
         let nq = query.len() / q_width;
         let nk = keys.len() / kv_width;
-        if scores.len() < nk {
-            return Err(Error::Length {
-                expected: nk,
-                actual: scores.len(),
-            });
+        match mask {
+            AttentionMask::Causal if nq > nk => Err(Error::Shape),
+            AttentionMask::Additive(t) => Ok(AttentionMask::Additive(t.broadcast_to([
+                self.query_heads,
+                nq,
+                nk,
+            ])?)),
+            _ => Ok(mask),
         }
-        let biases = match mask {
-            AttentionMask::Causal if nq > nk => return Err(Error::Shape),
-            AttentionMask::Additive(tensor) => {
-                Some(tensor.broadcast_to([self.query_heads, nq, nk])?)
-            }
-            _ => None,
-        };
-        for (i, (q, y)) in query
-            .chunks_exact(q_width)
-            .zip(out.chunks_exact_mut(q_width))
+    }
+
+    fn compute(
+        self,
+        query: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        mask: AttentionMask<'_>,
+        out: &mut [f32],
+        scores: &mut [f32],
+    ) {
+        let queries = query.chunks_exact(self.query_width());
+        let nq = queries.len();
+        let nk = scores.len();
+        for (i, (q, y)) in queries
+            .zip(out.chunks_exact_mut(self.query_width()))
             .enumerate()
         {
-            let visible = match mask {
-                AttentionMask::Causal => nk - nq + i + 1,
-                _ => nk,
+            let (visible, bias) = match mask {
+                AttentionMask::Causal => (nk - nq + i + 1, None),
+                AttentionMask::Additive(t) => (nk, Some((t, i, nq))),
+                AttentionMask::None => (nk, None),
             };
-            let prefix = visible * kv_width;
+            let prefix = visible * self.kv_width();
             let context = Context {
                 keys: &keys[..prefix],
                 values: &values[..prefix],
                 scores: &mut scores[..visible],
-                bias: biases.map(|t| (t, i, nq)),
+                bias,
             };
             self.attend(q, context, y);
         }
-        Ok(())
     }
 
     fn attend(self, query: &[f32], ctx: Context<'_>, out: &mut [f32]) {
@@ -239,6 +340,27 @@ struct Context<'a> {
     bias: Option<(Tensor<'a>, usize, usize)>,
 }
 
+/// A fixed-capacity ring of keys and values for a single sequence.
+///
+/// Once full, each push evicts the oldest token. [`Self::position`] tracks
+/// the next absolute token index, even after eviction. Use it when applying
+/// [`Rope`] to queries and keys **before** pushing the new token.
+///
+/// ```
+/// use paperhako::nn::{Attention, Rope, RopeLayout};
+///
+/// let mut cache = Attention::grouped(2, 1, 2)?.cache(32)?;
+/// let rope = Rope::new(2, 10_000., RopeLayout::Interleaved)?;
+/// let mut query = [1., 0., 0., 1.];
+/// let mut key = [0., 1.];
+/// let mut out = [0.; 4];
+/// rope.apply(cache.position(), &mut query)?;
+/// rope.apply(cache.position(), &mut key)?;
+/// cache.step(&query, &key, &[3., 4.], &mut out)?;
+/// assert_eq!(out, [3., 4., 3., 4.]);
+/// assert_eq!(cache.position(), 1);
+/// # Ok::<(), paperhako::Error>(())
+/// ```
 pub struct KvCache {
     attention: Attention,
     dtype: DType,
@@ -262,42 +384,52 @@ impl fmt::Debug for KvCache {
 }
 
 impl KvCache {
+    /// Attention configuration used by this cache.
     pub fn attention(&self) -> Attention {
         self.attention
     }
 
+    /// Storage format of keys and values.
     pub fn dtype(&self) -> DType {
         self.dtype
     }
 
+    /// Maximum number of retained tokens.
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
+    /// Number of tokens currently visible to a query.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether the cache contains no tokens.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// Absolute index of the next token, including previously evicted tokens.
     pub fn position(&self) -> u64 {
         self.position
     }
 
+    /// Bytes reserved for keys, values and the internal score buffer.
     pub fn storage_bytes(&self) -> usize {
         size_of_val(self.storage.as_slice())
     }
 
+    /// Starts a new sequence at position zero, keeping the allocation.
     pub fn reset(&mut self) {
         self.len = 0;
         self.next = 0;
         self.position = 0;
     }
 
-    // Discard the newest entries. Evicted entries stay evicted, so position
-    // can remain nonzero even after removing everything still in the ring.
+    /// Discards the newest `count` tokens and moves the position back by `count`.
+    ///
+    /// Fails if `count` exceeds [`Self::len`]. Evicted tokens stay evicted,
+    /// so rewinding to an empty cache can leave a nonzero position.
     pub fn rewind(&mut self, count: usize) -> Result<()> {
         if count > self.len {
             return Err(Error::Invalid("cannot rewind past the retained KV cache"));
@@ -322,6 +454,10 @@ impl KvCache {
         Ok(())
     }
 
+    /// Appends one token, evicting the oldest entry if full.
+    ///
+    /// Fails if either slice differs from [`Attention::kv_width`] or if the
+    /// next absolute position would overflow.
     pub fn push(&mut self, key: &[f32], value: &[f32]) -> Result<()> {
         let width = self.attention.kv_width();
         check_len(key.len(), width)?;
@@ -364,6 +500,10 @@ impl KvCache {
         check_len(out.len(), query.len())
     }
 
+    /// Attends to all retained tokens without advancing the cache.
+    ///
+    /// Requires a nonempty cache and exactly [`Attention::query_width`]
+    /// values in both slices. Reuses the cache's internal score buffer.
     pub fn attend(&mut self, query: &[f32], out: &mut [f32]) -> Result<()> {
         self.check_query(query, out)?;
         let slots = self.storage.len() - self.capacity;
@@ -373,6 +513,8 @@ impl KvCache {
         Ok(())
     }
 
+    /// Number of `f32` scores for [`Self::attend_with_pool`] at full capacity
+    /// and maximum parallelism. Returns an error on size overflow.
     pub fn scratch_len(&self, pool: &ThreadPool) -> Result<usize> {
         product(
             self.capacity,
@@ -380,8 +522,11 @@ impl KvCache {
         )
     }
 
-    // Each worker reuses one row of scores. The caller can share the same
-    // scratch across layers and limit concurrency by supplying fewer rows.
+    /// Attends using an external score buffer, allowing shared access to the cache.
+    ///
+    /// The same checks as [`Self::attend`] apply. Each worker reuses one row
+    /// of [`Self::len`] scores. At least one row is required. Fewer rows
+    /// than [`Self::scratch_len`] allows can limit parallelism.
     pub fn attend_with_pool(
         &self,
         query: &[f32],
@@ -390,12 +535,7 @@ impl KvCache {
         pool: &ThreadPool,
     ) -> Result<()> {
         self.check_query(query, out)?;
-        if scores.len() < self.len {
-            return Err(Error::Length {
-                expected: self.len,
-                actual: scores.len(),
-            });
-        }
+        check_min_len(scores.len(), self.len)?;
         let kv = &self.storage[..self.storage.len() - self.capacity];
         #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
         {
@@ -448,6 +588,10 @@ impl KvCache {
         );
     }
 
+    /// Appends one token, then attends over the window including that token.
+    ///
+    /// Checks all lengths and the position as in [`Self::push`] and
+    /// [`Self::attend`] before changing the cache.
     pub fn step(
         &mut self,
         query: &[f32],
@@ -462,12 +606,18 @@ impl KvCache {
     }
 }
 
+/// Pairing of coordinates within each rotary embedding head.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RopeLayout {
+    /// Pair adjacent elements `(2i, 2i + 1)`.
     Interleaved,
+    /// Pair corresponding elements in the two halves `(i, i + head_dim / 2)`.
     SplitHalf,
 }
 
+/// Precomputed frequencies for rotary position embeddings.
+///
+/// See [`KvCache`] for an incremental decoding example.
 pub struct Rope {
     frequencies: Vec<f64>,
     layout: RopeLayout,
@@ -483,6 +633,10 @@ impl fmt::Debug for Rope {
 }
 
 impl Rope {
+    /// Precomputes the frequency `base^(-2i / head_dim)` for each pair.
+    ///
+    /// Requires a positive even head dimension and a positive finite base.
+    /// Returns an error if the frequency table cannot be allocated.
     pub fn new(head_dim: usize, base: f32, layout: RopeLayout) -> Result<Self> {
         if head_dim == 0 || !head_dim.is_multiple_of(2) {
             return Err(Error::Shape);
@@ -500,14 +654,19 @@ impl Rope {
         })
     }
 
+    /// Coordinate pairing within a head.
     pub fn layout(&self) -> RopeLayout {
         self.layout
     }
 
+    /// Number of values rotated together in one head.
     pub fn head_dim(&self) -> usize {
         self.frequencies.len() * 2
     }
 
+    /// Rotates all heads of one token at the same absolute position in place.
+    ///
+    /// The slice length must be a multiple of [`Self::head_dim`].
     pub fn apply(&self, position: u64, heads: &mut [f32]) -> Result<()> {
         let dim = self.head_dim();
         if !heads.len().is_multiple_of(dim) {

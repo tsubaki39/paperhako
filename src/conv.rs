@@ -1,17 +1,26 @@
-use crate::error::{check_len, product, zeros};
-use crate::{Error, Linear, Result, Shape, Tensor};
+use crate::error::{check_len, check_min_len, product, zeros};
+use crate::{Error, Linear, Result, Shape, Tensor, TensorBuf};
 use core::fmt;
 
+/// Spatial parameters shared by convolution and pooling.
+///
+/// Use `[time]` for one dimension or `[height, width]` for two. Parameters
+/// are checked when the window is used. Call [`Window::causal`] after
+/// setting the dilation so that it can compute the correct left padding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window<const D: usize> {
+    /// Number of taps along each spatial axis.
     pub kernel: [usize; D],
+    /// Distance between consecutive output positions.
     pub stride: [usize; D],
+    /// Distance between adjacent taps within a window.
     pub dilation: [usize; D],
-    // Per axis, [before, after].
+    /// Padding per axis as `[before, after]`.
     pub padding: [[usize; 2]; D],
 }
 
 impl<const D: usize> Window<D> {
+    /// Creates an unpadded window with unit stride and dilation.
     pub const fn new(kernel: [usize; D]) -> Self {
         Self {
             kernel,
@@ -19,6 +28,33 @@ impl<const D: usize> Window<D> {
             dilation: [1; D],
             padding: [[0; 2]; D],
         }
+    }
+
+    /// Sets the step between windows along each axis.
+    #[must_use]
+    pub const fn with_stride(mut self, stride: [usize; D]) -> Self {
+        self.stride = stride;
+        self
+    }
+
+    /// Sets the spacing between taps along each axis.
+    #[must_use]
+    pub const fn with_dilation(mut self, dilation: [usize; D]) -> Self {
+        self.dilation = dilation;
+        self
+    }
+
+    /// Sets explicit `[before, after]` padding for each axis.
+    #[must_use]
+    pub const fn with_padding(mut self, padding: [[usize; 2]; D]) -> Self {
+        self.padding = padding;
+        self
+    }
+
+    /// Pads both sides of each axis by the given amount.
+    #[must_use]
+    pub fn with_symmetric_padding(self, padding: [usize; D]) -> Self {
+        self.with_padding(padding.map(|p| [p, p]))
     }
 
     fn span(self, axis: usize) -> Result<usize> {
@@ -61,6 +97,9 @@ impl<const D: usize> Window<D> {
 }
 
 impl Window<1> {
+    /// Sets left padding to `(kernel - 1) * dilation` and right padding to zero.
+    ///
+    /// Returns an error on overflow or a zero kernel, stride or dilation.
     pub fn causal(mut self) -> Result<Self> {
         self.padding[0] = [self.span(0)? - 1, 0];
         Ok(self)
@@ -89,10 +128,29 @@ impl Window<2> {
     }
 }
 
+/// One-dimensional convolution over `[time, channels]`, optionally batched.
 pub type Conv1d<'a> = Conv<'a, 1>;
+/// Two-dimensional convolution over `[height, width, channels]`, optionally batched.
 pub type Conv2d<'a> = Conv<'a, 2>;
 
-// Channels last. Each projection row flattens [kernel..., input_channels/group].
+/// Channels-last convolution in one or two dimensions.
+///
+/// Each output channel has one weight row, flattened in
+/// `[kernel..., input_channels / groups]` order. The kernel is applied
+/// without flipping. Out-of-bounds samples contribute zero. To add bias
+/// or an activation, configure the underlying [`Linear`] layer first.
+///
+/// ```
+/// use paperhako::{Matrix, Tensor, nn::{Conv1d, Window}};
+///
+/// let w = Matrix::from_rows(&[[-1., 1.]])?;
+/// let conv = Conv1d::new(w, Window::new([2]))?;
+/// let x = Tensor::new(&[1., 3., 6., 10.], [4, 1])?;
+/// let y = conv.forward(x)?;
+/// assert_eq!(y.dims(), [3, 1]);
+/// assert_eq!(y.as_slice(), [2., 3., 4.]);
+/// # Ok::<(), paperhako::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct Conv<'a, const D: usize> {
     layer: Linear<'a>,
@@ -102,10 +160,19 @@ pub struct Conv<'a, const D: usize> {
 }
 
 impl<'a, const D: usize> Conv<'a, D> {
+    /// Creates a single-group convolution with the checks of [`Self::grouped`].
     pub fn new(layer: impl Into<Linear<'a>>, window: Window<D>) -> Result<Self> {
         Self::grouped(layer, window, 1)
     }
 
+    /// Splits the input and output channels into independent contiguous groups.
+    ///
+    /// # Errors
+    ///
+    /// Requires a one- or two-dimensional window with positive kernel,
+    /// stride and dilation. The kernel volume must divide the weight row
+    /// width, and `groups` must be a positive divisor of the output count.
+    /// Size calculations are checked for overflow.
     pub fn grouped(layer: impl Into<Linear<'a>>, window: Window<D>, groups: usize) -> Result<Self> {
         let layer = layer.into();
         let window = window.expand()?;
@@ -125,14 +192,20 @@ impl<'a, const D: usize> Conv<'a, D> {
         })
     }
 
+    /// Total input channels across all groups.
     pub fn input_channels(self) -> usize {
         self.input_channels
     }
 
+    /// Total output channels across all groups.
     pub fn output_channels(self) -> usize {
         self.layer.output_size()
     }
 
+    /// Infers the channels-last output, preserving any leading batch axis.
+    ///
+    /// Fails for a wrong rank or channel count, overflow, or a window that
+    /// does not fit the padded input.
     pub fn output_shape(self, input: Shape) -> Result<Shape> {
         check_len(input.row_len(), self.input_channels)?;
         self.window.output_shape::<D>(input, self.output_channels())
@@ -151,6 +224,7 @@ impl<'a, const D: usize> Conv<'a, D> {
             && self.layer.weights().as_f32().is_some()
     }
 
+    /// Minimum number of `f32` scratch values for [`Self::forward_into`].
     pub fn scratch_len(self) -> usize {
         if self.pointwise() || self.depthwise_f32() {
             0
@@ -159,21 +233,40 @@ impl<'a, const D: usize> Conv<'a, D> {
         }
     }
 
-    pub fn forward(self, input: Tensor<'_>, out: &mut [f32], scratch: &mut [f32]) -> Result<Shape> {
+    /// Applies this convolution and allocates the output and any scratch space.
+    ///
+    /// Requires a contiguous input accepted by [`Self::output_shape`].
+    /// Returns an error if either allocation fails.
+    pub fn forward(self, input: Tensor<'_>) -> Result<TensorBuf> {
+        input.as_slice()?;
+        let mut out = TensorBuf::zeros(self.output_shape(input.shape())?)?;
+        let mut scratch = zeros(self.scratch_len())?;
+        self.forward_into(input, out.as_mut_slice(), &mut scratch)?;
+        Ok(out)
+    }
+
+    /// Applies the convolution with reusable buffers and returns a view of `out`.
+    ///
+    /// # Errors
+    ///
+    /// Requires contiguous input, exactly the output size given by
+    /// [`Self::output_shape`] and at least [`Self::scratch_len`] scratch
+    /// values. Extra scratch can enable batching several patches together.
+    pub fn forward_into<'o>(
+        self,
+        input: Tensor<'_>,
+        out: &'o mut [f32],
+        scratch: &mut [f32],
+    ) -> Result<Tensor<'o>> {
         let src_shape = input.shape();
         let dst_shape = self.output_shape(src_shape)?;
         check_len(out.len(), dst_shape.element_count())?;
         let src = input.as_slice()?;
         if self.pointwise() {
-            self.layer.forward(src, out)?;
-            return Ok(dst_shape);
+            self.layer.forward_into(src, out)?;
+            return Ok(Tensor::contiguous(out, dst_shape));
         }
-        if scratch.len() < self.scratch_len() {
-            return Err(Error::Length {
-                expected: self.scratch_len(),
-                actual: scratch.len(),
-            });
-        }
+        check_min_len(scratch.len(), self.scratch_len())?;
         let (h, w, c) = hwc::<D>(src_shape);
         let (oh, ow, n) = hwc::<D>(dst_shape);
         for (image, result) in src
@@ -203,17 +296,17 @@ impl<'a, const D: usize> Conv<'a, D> {
                         self.gather_patch(image, [h, w], [pixel / ow, pixel % ow], group, patch);
                     }
                     if self.groups == 1 {
-                        self.layer.forward(patches, chunk)?;
+                        self.layer.forward_into(patches, chunk)?;
                     } else {
                         let start = group * per_group;
                         let layer = self.layer.slice_outputs(start..start + per_group)?;
-                        layer.forward_one(patches, &mut chunk[start..start + per_group])?;
+                        layer.forward_one_into(patches, &mut chunk[start..start + per_group])?;
                     }
                 }
                 cursor += count;
             }
         }
-        Ok(dst_shape)
+        Ok(Tensor::contiguous(out, dst_shape))
     }
 
     fn gather_patch(
@@ -305,6 +398,10 @@ fn hwc<const D: usize>(shape: Shape) -> (usize, usize, usize) {
 }
 
 impl<'a> Conv1d<'a> {
+    /// Creates a zero-initialized stream for a [causal](Window::causal) window.
+    ///
+    /// Returns an error for noncausal padding or if history storage cannot
+    /// be sized or allocated.
     pub fn stream(self) -> Result<CausalConv1d<'a>> {
         let span = self.window.span(1)?;
         if self.window.padding[1] != [span - 1, 0] {
@@ -324,6 +421,22 @@ impl<'a> Conv1d<'a> {
     }
 }
 
+/// Stateful causal convolution for chunks of consecutive frames.
+///
+/// The stream retains both past samples and stride phase across pushes.
+///
+/// ```
+/// use paperhako::{Matrix, nn::{Conv1d, Window}};
+///
+/// let window = Window::new([2]).with_stride([2]).causal()?;
+/// let conv = Conv1d::new(Matrix::from_rows(&[[1., 1.]])?, window)?;
+/// let mut stream = conv.stream()?;
+/// let mut out = [0.; 2];
+/// assert_eq!(stream.push(&[1.], &mut out)?, 1);
+/// assert_eq!(stream.push(&[2., 3.], &mut out[1..])?, 1);
+/// assert_eq!(out, [1., 5.]);
+/// # Ok::<(), paperhako::Error>(())
+/// ```
 pub struct CausalConv1d<'a> {
     conv: Conv1d<'a>,
     span: usize,
@@ -343,18 +456,25 @@ impl fmt::Debug for CausalConv1d<'_> {
 }
 
 impl CausalConv1d<'_> {
+    /// Clears history and restores the initial stride phase.
     pub fn reset(&mut self) {
         self.next = 0;
         self.skip = 0;
         self.storage.fill(0.0);
     }
 
+    /// Predicts the number of output frames for the next push at this phase.
     pub fn output_frames(&self, input_frames: usize) -> usize {
         input_frames
             .saturating_sub(self.skip)
             .div_ceil(self.conv.window.stride[1])
     }
 
+    /// Consumes complete frames, returning the number of **frames** written.
+    ///
+    /// Fails before advancing if input ends mid-frame or the destination
+    /// contains fewer than `output_frames * output_channels` elements.
+    /// Any unused suffix of `out` is untouched.
     pub fn push(&mut self, input: &[f32], out: &mut [f32]) -> Result<usize> {
         let conv = self.conv;
         let c = conv.input_channels;
@@ -363,12 +483,7 @@ impl CausalConv1d<'_> {
         }
         let frames = self.output_frames(input.len() / c);
         let expected = product(frames, conv.output_channels())?;
-        if out.len() < expected {
-            return Err(Error::Length {
-                expected,
-                actual: out.len(),
-            });
-        }
+        check_min_len(out.len(), expected)?;
         let (history, patch) = self.storage.split_at_mut(self.span * c);
         let mut outputs = out[..expected].chunks_exact_mut(conv.output_channels());
         let in_group = c / conv.groups;
@@ -391,25 +506,47 @@ impl CausalConv1d<'_> {
                 }
                 conv.layer
                     .slice_outputs(group * out_group..(group + 1) * out_group)?
-                    .forward_one(patch, y)?;
+                    .forward_one_into(patch, y)?;
             }
         }
         Ok(frames)
     }
 }
 
+/// Spatial pooling on channels-last images with an optional leading batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Pool2d {
+    /// Maximum of in-bounds samples, or negative infinity for an empty window.
     Max,
+    /// Mean of in-bounds samples, or zero for an empty window.
     Average,
 }
 
 impl Pool2d {
+    /// Infers the output shape, rejecting invalid windows, ranks or overflow.
     pub fn output_shape(self, input: Shape, window: Window<2>) -> Result<Shape> {
         window.output_shape::<2>(input, input.row_len())
     }
 
-    pub fn forward(self, input: Tensor<'_>, window: Window<2>, out: &mut [f32]) -> Result<Shape> {
+    /// Pools a contiguous image or batch into a new tensor.
+    ///
+    /// Fails if the input or window is invalid or allocation fails.
+    pub fn forward(self, input: Tensor<'_>, window: Window<2>) -> Result<TensorBuf> {
+        input.as_slice()?;
+        let mut out = TensorBuf::zeros(self.output_shape(input.shape(), window)?)?;
+        self.forward_into(input, window, out.as_mut_slice())?;
+        Ok(out)
+    }
+
+    /// Pools a contiguous input into exactly [`Self::output_shape`] elements.
+    ///
+    /// Returns a view borrowing the destination on success.
+    pub fn forward_into<'o>(
+        self,
+        input: Tensor<'_>,
+        window: Window<2>,
+        out: &'o mut [f32],
+    ) -> Result<Tensor<'o>> {
         let shape = self.output_shape(input.shape(), window)?;
         check_len(out.len(), shape.element_count())?;
         let (h, w, c) = hwc::<2>(input.shape());
@@ -454,6 +591,6 @@ impl Pool2d {
                 }
             }
         }
-        Ok(shape)
+        Ok(Tensor::contiguous(out, shape))
     }
 }

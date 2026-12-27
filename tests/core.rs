@@ -34,12 +34,12 @@ fn broadcasting_and_batched_matmul() -> Result<()> {
     let x = Tensor::new(&[1., 2., 3., 4.], [2, 1, 2])?;
     let w = Tensor::new(&[1., 0., 0., 1., 1., 1.], [3, 2])?.transpose(0, 1)?;
     let mut y = [0.; 6];
-    assert_eq!(ops::matmul(x, w, &mut y)?.dims(), [2, 1, 3]);
+    assert_eq!(ops::matmul_into(x, w, &mut y)?.dims(), [2, 1, 3]);
     assert_eq!(y, [1., 2., 3., 3., 4., 7.]);
-    ops::add(x, Tensor::new(&[1., -1.], [2])?, &mut y[..4])?;
+    ops::add_into(x, Tensor::new(&[1., -1.], [2])?, &mut y[..4])?;
     assert_eq!(y[..4], [2., 1., 4., 3.]);
     assert!(x.broadcast_to([2, 3, 3]).is_err());
-    assert!(ops::matmul(x, w, &mut y[..5]).is_err());
+    assert!(ops::matmul_into(x, w, &mut y[..5]).is_err());
     Ok(())
 }
 
@@ -71,7 +71,7 @@ fn stable_softmax_and_norms() -> Result<()> {
 fn quantized_block_layout_and_signed_extremes() -> Result<()> {
     // Q4_0 packs lanes i and i + 16 in the same byte.
     let w: [f32; 32] = std::array::from_fn(|i| i.min(31 - i) as f32 - 8.);
-    let q4 = PackedMatrix::new(&w, 1, 32, DType::Q4_0)?;
+    let q4 = PackedMatrix::new(&w, [1, 32], DType::Q4_0)?;
     assert_eq!(&q4.as_bytes()[..2], &f16::ONE.to_le_bytes());
     for (i, &byte) in q4.as_bytes()[2..].iter().enumerate() {
         assert_eq!(byte, i as u8 | ((15 - i) as u8) << 4);
@@ -80,19 +80,19 @@ fn quantized_block_layout_and_signed_extremes() -> Result<()> {
     // GGUF can contain -128 even though the symmetric encoder stops at -127.
     let mut block = [128; 34];
     block[..2].copy_from_slice(&f16::ONE.to_le_bytes());
-    let layer = Linear::new(Matrix::from_bytes(&block, DType::Q8_0, 1, 32)?);
+    let layer = Linear::new(Matrix::from_bytes(&block, [1, 32], DType::Q8_0)?);
     let mut out = [0.; 4];
-    layer.forward(&[-127.; 128], &mut out)?;
+    layer.forward_into(&[-127.; 128], &mut out)?;
     assert_eq!(out, [32. * 128. * 127.; 4]);
-    assert!(PackedMatrix::new(&[f32::NAN], 1, 1, DType::Q4_0).is_err());
-    assert!(Matrix::from_bytes(&block[..33], DType::Q8_0, 1, 32).is_err());
+    assert!(PackedMatrix::new(&[f32::NAN], [1, 1], DType::Q4_0).is_err());
+    assert!(Matrix::from_bytes(&block[..33], [1, 32], DType::Q8_0).is_err());
     Ok(())
 }
 
 fn check_projection(dtype: DType, mode: QuantMode, m: usize, k: usize, n: usize) -> Result<()> {
-    let mut bytes = vec![0; 1 + dtype.byte_len(n, k)?];
+    let mut bytes = vec![0; 1 + dtype.byte_len([n, k])?];
     dtype.encode_into(&data(n * k, 21), k, &mut bytes[1..])?;
-    let matrix = Matrix::from_bytes(&bytes[1..], dtype, n, k)?;
+    let matrix = Matrix::from_bytes(&bytes[1..], [n, k], dtype)?;
     let mut weights = vec![0.; n * k];
     matrix.copy_to(&mut weights)?;
 
@@ -101,10 +101,10 @@ fn check_projection(dtype: DType, mode: QuantMode, m: usize, k: usize, n: usize)
     x[k..2 * k].fill(0.);
     let mut batch = vec![f32::NAN; m * n];
     let mut single = vec![f32::NAN; n];
-    layer.forward(&x, &mut batch)?;
+    layer.forward_into(&x, &mut batch)?;
     for (i, row) in x.chunks_exact_mut(k).enumerate() {
         let y = &batch[i * n..][..n];
-        layer.forward_one(row, &mut single)?;
+        layer.forward_one_into(row, &mut single)?;
         if dtype.is_quantized() && mode == QuantMode::DynamicInt8 {
             assert_eq!(y, single, "{dtype:?}, row {i}");
             // Reproduce activation rounding independently of the SIMD kernels.
@@ -151,14 +151,14 @@ fn projections_match_decoded_dot_products() -> Result<()> {
 
 #[test]
 fn shared_projections_validate_before_writing() -> Result<()> {
-    let a = Linear::new(Matrix::new(&[1., 2., 3., 4.], 2, 2)?);
-    let b = Linear::new(Matrix::new(&[-1., 3.], 1, 2)?).with_bias(&[0.5])?;
+    let a = Linear::new(Matrix::new(&[1., 2., 3., 4.], [2, 2])?);
+    let b = Linear::new(Matrix::new(&[-1., 3.], [1, 2])?).with_bias(&[0.5])?;
     let mut x = [9.; 4];
     let mut y = [9.; 2];
     let input = [1., 2., 3., 4.];
-    assert!(Linear::forward_many(&input, [(a, &mut x), (b, &mut y[..1])]).is_err());
+    assert!(Linear::forward_many_into(&input, [(a, &mut x), (b, &mut y[..1])]).is_err());
     assert_eq!(x, [9.; 4]);
-    Linear::forward_many(&input, [(a, &mut x), (b, &mut y)])?;
+    Linear::forward_many_into(&input, [(a, &mut x), (b, &mut y)])?;
     assert_eq!(x, [5., 11., 11., 25.]);
     assert_eq!(y, [5.5, 9.5]);
     Ok(())
@@ -174,29 +174,168 @@ fn parallel_projections_match_serial() -> Result<()> {
     // Split across output channels for short batches and input rows for long ones.
     for (m, k, n, ty) in [(7, 257, 223, DType::F16), (71, 65, 61, DType::Q8_0)] {
         let input = data(m * k, 7);
-        let w = PackedMatrix::new(&data(k * n, 9), n, k, ty)?;
+        let w = PackedMatrix::new(&data(k * n, 9), [n, k], ty)?;
         let bias = data(n, 42);
         let layer = Linear::new(&w).with_bias(&bias)?;
         let mut expected = vec![0.; m * n];
         let mut out = vec![f32::NAN; m * n];
-        layer.forward(&input, &mut expected)?;
-        layer.with_thread_pool(&pool).forward(&input, &mut out)?;
+        layer.forward_into(&input, &mut expected)?;
+        layer
+            .with_thread_pool(&pool)
+            .forward_into(&input, &mut out)?;
         assert_eq!(out, expected);
     }
     let input = data(257, 17);
-    let w = PackedMatrix::new(&data(257 * 449, 3), 449, 257, DType::Q4_0)?;
+    let w = PackedMatrix::new(&data(257 * 449, 3), [449, 257], DType::Q4_0)?;
     let layer = Linear::new(&w);
     let mut expected = [0.; 449];
     let mut out = [0.; 449];
-    layer.forward_one(&input, &mut expected)?;
+    layer.forward_one_into(&input, &mut expected)?;
     let par = layer.with_thread_pool(&pool);
     let (a, b) = out.split_at_mut(73);
     pool.install(|| {
-        Linear::forward_many(
+        Linear::forward_many_into(
             &input,
             [(par.slice_outputs(..73)?, a), (par.slice_outputs(73..)?, b)],
         )
     })?;
     assert_eq!(out, expected);
+    Ok(())
+}
+
+#[test]
+fn row_constructors_borrow_or_pack_the_expected_layout() -> Result<()> {
+    let rows = [[1., 2., 3.], [4., 5., 6.]];
+    let m = Matrix::from_rows(&rows)?;
+    assert_eq!(m.dims(), [2, 3]);
+    assert_eq!(m.as_f32().unwrap().as_ptr(), rows[0].as_ptr());
+    let x = Tensor::new(rows.as_flattened(), m.dims())?;
+    let borrowed = Matrix::try_from(x)?;
+    assert_eq!(borrowed.as_f32().unwrap().as_ptr(), rows[0].as_ptr());
+    assert_eq!(
+        Matrix::try_from(x.transpose(0, 1)?).unwrap_err(),
+        Error::NonContiguous
+    );
+    assert_eq!(Matrix::try_from(x.reshape([6])?).unwrap_err(), Error::Shape);
+    assert!(Matrix::from_rows::<2>(&[]).is_err());
+    assert!(Linear::from_rows(&[[]]).is_err());
+
+    for dtype in [DType::F16, DType::BF16, DType::Q4_0, DType::Q6_K] {
+        let packed = PackedMatrix::from_rows(&rows, dtype)?;
+        assert_eq!(packed.dims(), m.dims());
+        assert_eq!(packed.dtype(), dtype);
+        assert_eq!(packed.as_bytes().len(), dtype.byte_len(m.dims())?);
+        let raw = Matrix::from_bytes(packed.as_bytes(), packed.dims(), dtype)?;
+        let decoded = raw.decode()?;
+        assert_eq!(decoded.dims(), m.dims());
+        let mut buf = [0.; 6];
+        packed.as_matrix().copy_to(&mut buf)?;
+        assert_eq!(decoded.as_slice(), buf);
+    }
+    Ok(())
+}
+
+#[cfg(target_endian = "little")]
+#[test]
+fn typed_half_matrices_borrow_aligned_data() -> Result<()> {
+    use paperhako::bf16;
+    let half = [f16::ONE, f16::ZERO];
+    let bfloat = [bf16::ZERO, bf16::ONE];
+    let a = Matrix::from_f16(&half, [1, 2])?;
+    let b = Matrix::from_bf16(&bfloat, [2, 1])?;
+    assert_eq!(a.as_f16().unwrap().as_ptr(), half.as_ptr());
+    assert_eq!(b.as_bf16().unwrap().as_ptr(), bfloat.as_ptr());
+    assert_eq!(a.decode()?.as_slice(), [1., 0.]);
+    assert_eq!(b.decode()?.as_slice(), [0., 1.]);
+    Ok(())
+}
+
+#[test]
+fn owned_tensors_preserve_shape_and_transfer_the_allocation() -> Result<()> {
+    use paperhako::TensorBuf;
+    let data = vec![1., 2., 3., 4., 5., 6.];
+    let ptr = data.as_ptr();
+    let mut buf = TensorBuf::from_vec(data, [2, 3])?;
+    buf.as_mut_slice()[1] = 9.;
+    assert_eq!(buf.as_ref().as_ptr(), ptr);
+    let view = buf.as_tensor().transpose(0, 1)?;
+    let copy = view.to_contiguous()?;
+    assert_eq!(copy.shape(), view.shape());
+    assert_eq!(copy.as_slice(), [1., 4., 9., 5., 3., 6.]);
+    let returned = buf.into_vec();
+    assert_eq!(returned.as_ptr(), ptr);
+    assert!(TensorBuf::from_vec(vec![1.], [2]).is_err());
+    assert_eq!(TensorBuf::zeros([])?.as_slice(), [0.]);
+    assert_eq!(
+        TensorBuf::zeros([usize::MAX]).unwrap_err(),
+        Error::Allocation
+    );
+    assert_eq!(
+        Tensor::with_strides(&[1., 2.], [2], [2]).unwrap_err(),
+        Error::BufferTooSmall {
+            required: 3,
+            actual: 2
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn owned_and_borrowed_operations_agree_on_strided_inputs() -> Result<()> {
+    let a = Tensor::new(&[2., 4., 6., 8.], [2, 2])?.transpose(0, 1)?;
+    let b = Tensor::new(&[1., 2.], [2])?;
+    let mut storage = [0.; 4];
+    let ptr = storage.as_ptr();
+    let check = |expected: paperhako::TensorBuf, actual: Tensor<'_>| {
+        assert_eq!(actual.as_slice().unwrap().as_ptr(), ptr);
+        assert_eq!(actual.shape(), expected.shape());
+        assert_eq!(actual.as_slice().unwrap(), expected.as_slice());
+    };
+    check(ops::add(a, b)?, ops::add_into(a, b, &mut storage)?);
+    check(ops::sub(a, b)?, ops::sub_into(a, b, &mut storage)?);
+    check(ops::mul(a, b)?, ops::mul_into(a, b, &mut storage)?);
+    check(ops::div(a, b)?, ops::div_into(a, b, &mut storage)?);
+    let column = b.reshape([2, 1])?;
+    let product = ops::matmul(a, column)?;
+    assert_eq!(product.dims(), [2, 1]);
+    assert_eq!(product.as_slice(), [14., 20.]);
+    assert_eq!(
+        ops::matmul_into(a, column, &mut storage[..2])?.as_slice()?,
+        product.as_slice()
+    );
+    let scalar = Tensor::new(&[2.], [])?;
+    assert_eq!(ops::div(scalar, scalar)?.dims(), []);
+    assert_eq!(ops::mul(a, scalar)?.as_slice(), [4., 12., 8., 16.]);
+    Ok(())
+}
+
+#[test]
+fn allocating_layers_validate_batch_shapes_and_match_in_place_paths() -> Result<()> {
+    use paperhako::Activation;
+    let layer = Linear::from_rows(&[[1., -2.], [0., -1.], [1., 1.]])?
+        .with_bias(&[0.5, 1., 0.])?
+        .with_activation(Activation::Relu);
+    let x = [1., 2., 3., 0.];
+    assert_eq!(layer.forward(&x)?, [0., 0., 3., 3.5, 1., 3.]);
+    assert_eq!(layer.forward(&x[..3]), Err(Error::Shape));
+    assert!(layer.forward(&[])?.is_empty());
+    let mut out = [7.; 5];
+    assert_eq!(
+        layer.forward_into(&x, &mut out),
+        Err(Error::Length {
+            expected: 6,
+            actual: 5
+        })
+    );
+    assert_eq!(out, [7.; 5]);
+
+    let norm = Norm::rms(&[1., 2.], 1e-5)?;
+    let act = Activation::Silu;
+    let mut tmp = x;
+    norm.apply(&mut tmp)?;
+    close(&norm.forward(&x)?, &tmp, 1e-6);
+    act.apply(&mut tmp);
+    close(&act.forward(&norm.forward(&x)?)?, &tmp, 1e-6);
+    assert_eq!(norm.forward(&x[..1]), Err(Error::Shape));
     Ok(())
 }

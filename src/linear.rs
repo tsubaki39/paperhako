@@ -1,4 +1,4 @@
-use crate::error::{check_len, product};
+use crate::error::{check_len, output_len, product, zeros};
 use crate::matrix::Storage;
 use crate::nn::Activation;
 #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
@@ -10,13 +10,38 @@ use core::ops::RangeBounds;
 #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
 const MAX_PANEL_ROWS: usize = 64;
 
+/// How a [`Linear`] layer multiplies block-quantized weights.
+///
+/// Floating-point weights ignore this setting.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum QuantMode {
+    /// Quantize each block of activations to 8 bits before multiplication.
     #[default]
     DynamicInt8,
+    /// Keep activations in `f32` and decode weights during multiplication.
     WeightOnly,
 }
 
+/// A dense projection with optional bias and activation.
+///
+/// Each row computes `activation(input × weightsᵀ + bias)`. Weights have
+/// shape `[output_size, input_size]`. Layers borrow their weights and can
+/// be copied cheaply, including when used in a [`crate::Graph`].
+///
+/// ```
+/// use paperhako::{Activation, Linear};
+///
+/// let layer = Linear::from_rows(&[[1., -1.], [0., 2.]])?
+///     .with_bias(&[0.5, -1.])?
+///     .with_activation(Activation::Relu);
+/// assert_eq!(layer.forward(&[3., 1.])?, [2.5, 1.]);
+///
+/// // Two inputs, reusing a preallocated output.
+/// let mut out = [0.; 4];
+/// layer.forward_into(&[3., 1., 0., 2.], &mut out)?;
+/// assert_eq!(out, [2.5, 1., 0., 3.]);
+/// # Ok::<(), paperhako::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct Linear<'a> {
     weights: Matrix<'a>,
@@ -27,15 +52,29 @@ pub struct Linear<'a> {
 }
 
 impl<'a> Linear<'a> {
+    /// Borrows weights with no bias, identity activation and no worker pool.
+    ///
+    /// Accepts a [`Matrix`], a `&PackedMatrix` or a [`crate::gguf::Weight`].
+    /// Quantized weights use [`QuantMode::DynamicInt8`] by default.
     pub fn new(weights: impl Into<Matrix<'a>>) -> Self {
         Self::from(weights.into())
     }
 
+    /// Borrows one nonempty row per output. At least one output is required.
+    pub fn from_rows<const C: usize>(rows: &'a [[f32; C]]) -> Result<Self> {
+        Ok(Self::new(Matrix::from_rows(rows)?))
+    }
+
+    /// Adds or replaces the bias, requiring one value per output.
     pub fn with_bias(mut self, bias: &'a [f32]) -> Result<Self> {
-        self.bias = Some(Matrix::new(bias, self.output_size(), 1)?);
+        self.bias = Some(Matrix::new(bias, [self.output_size(), 1])?);
         Ok(self)
     }
 
+    /// Borrows a possibly encoded bias without decoding it up front.
+    ///
+    /// Accepts a floating-point row or column vector with one value per output.
+    /// Other shapes and quantized biases are rejected.
     pub fn with_bias_matrix(mut self, bias: impl Into<Matrix<'a>>) -> Result<Self> {
         let bias = bias.into();
         if bias.dtype().is_quantized() || (bias.rows() != 1 && bias.cols() != 1) {
@@ -45,58 +84,71 @@ impl<'a> Linear<'a> {
         check_len(bias.rows() * bias.cols(), n)?;
         // Store a column so channel slicing always applies to weights and bias alike.
         self.bias = Some(match bias.storage {
-            Storage::F32(v) => Matrix::new(v, n, 1)?,
-            Storage::Encoded(t, bytes) => Matrix::from_bytes(bytes, t, n, 1)?,
+            Storage::F32(v) => Matrix::new(v, [n, 1])?,
+            Storage::Encoded(t, bytes) => Matrix::from_bytes(bytes, [n, 1], t)?,
         });
         Ok(self)
     }
 
+    /// Selects the activation applied after the bias.
     #[must_use]
     pub fn with_activation(mut self, activation: Activation) -> Self {
         self.activation = activation;
         self
     }
 
+    /// Selects the activation precision for block-quantized weights.
     #[must_use]
     pub fn with_quant_mode(mut self, mode: QuantMode) -> Self {
         self.quant_mode = mode;
         self
     }
 
+    /// Allows sufficiently large projections to use a shared worker pool.
     #[must_use]
     pub fn with_thread_pool(mut self, pool: &'a ThreadPool) -> Self {
         self.pool = Some(pool);
         self
     }
 
+    /// Configured multiplication strategy for quantized weights.
     pub fn quant_mode(self) -> QuantMode {
         self.quant_mode
     }
 
+    /// Worker pool associated with this layer, if any.
     pub fn thread_pool(self) -> Option<&'a ThreadPool> {
         self.pool
     }
 
+    /// Borrowed weights with one row per output.
     pub fn weights(self) -> Matrix<'a> {
         self.weights
     }
 
+    /// Bias as an `[output_size, 1]` column, if present.
     pub fn bias(self) -> Option<Matrix<'a>> {
         self.bias
     }
 
+    /// Activation applied after each projection.
     pub fn activation(self) -> Activation {
         self.activation
     }
 
+    /// Number of values in one input row.
     pub fn input_size(self) -> usize {
         self.weights.cols()
     }
 
+    /// Number of values produced per input row.
     pub fn output_size(self) -> usize {
         self.weights.rows()
     }
 
+    /// Replaces the last dimension with the output width.
+    ///
+    /// The input must have a last dimension equal to [`Self::input_size`].
     pub fn output_shape(self, input: Shape) -> Result<Shape> {
         if input.row_len() != self.input_size() {
             return Err(Error::Shape);
@@ -104,6 +156,7 @@ impl<'a> Linear<'a> {
         input.with_last(self.output_size())
     }
 
+    /// Restricts weights and bias to a nonempty, in-bounds range of outputs.
     pub fn slice_outputs(self, range: impl RangeBounds<usize>) -> Result<Self> {
         let range = checked_range(range, self.output_size())?;
         let weights = self.weights.rows_in(range.clone());
@@ -115,31 +168,52 @@ impl<'a> Linear<'a> {
         })
     }
 
-    // A dedicated single-vector entry point lets embedded builds omit
-    // batched packing and matrix multiplication kernels entirely.
-    pub fn forward_one(self, input: &[f32], output: &mut [f32]) -> Result<()> {
+    /// Projects one or more consecutive rows into a new vector.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the input contains an incomplete row or the output cannot
+    /// be allocated. An empty batch produces an empty vector.
+    pub fn forward(self, input: &[f32]) -> Result<Vec<f32>> {
+        let len = output_len(input.len(), self.input_size(), self.output_size())?;
+        let mut out = zeros(len)?;
+        self.project_batch(input, &mut out);
+        Ok(out)
+    }
+
+    /// Projects exactly one row into an existing output slice.
+    ///
+    /// Both lengths must match their respective layer widths. Using only
+    /// this entry point lets small builds omit the batch kernels.
+    pub fn forward_one_into(self, input: &[f32], output: &mut [f32]) -> Result<()> {
         check_len(input.len(), self.input_size())?;
         check_len(output.len(), self.output_size())?;
         self.project::<false>(input, output);
         Ok(())
     }
 
-    pub fn forward(self, input: &[f32], output: &mut [f32]) -> Result<()> {
-        let k = self.input_size();
-        let n = self.output_size();
-        if !input.len().is_multiple_of(k) {
-            return Err(Error::Shape);
-        }
-        check_len(output.len(), product(input.len() / k, n)?)?;
-        if !input.is_empty() {
-            self.project_batch(input, output);
-        }
+    /// Projects consecutive rows into an existing buffer without allocating.
+    ///
+    /// # Errors
+    ///
+    /// Requires complete input rows and exactly `rows * output_size` output
+    /// values. Both lengths are checked before writing.
+    pub fn forward_into(self, input: &[f32], output: &mut [f32]) -> Result<()> {
+        check_len(
+            output.len(),
+            output_len(input.len(), self.input_size(), self.output_size())?,
+        )?;
+        self.project_batch(input, output);
         Ok(())
     }
 
-    // Independent projections of the same input, such as Q/K/V or the two
-    // sides of a gated layer. Validate every destination before writing any.
-    pub fn forward_many<const N: usize>(
+    /// Runs independent projections of the same input, such as Q, K and V.
+    ///
+    /// # Errors
+    ///
+    /// All layers must have the same input width. The input and every
+    /// destination are validated as in [`Self::forward_into`] before writing.
+    pub fn forward_many_into<const N: usize>(
         input: &[f32],
         projections: [(Self, &mut [f32]); N],
     ) -> Result<()> {
@@ -182,11 +256,13 @@ impl<'a> Linear<'a> {
         Ok(())
     }
 
-    // Share batched dispatch across forward_many arities on WASM. Leave
-    // forward_one free to specialize for a known bias and quantization mode.
+    // Share batched dispatch across forward_many_into arities on WASM. Leave
+    // forward_one_into free to specialize for a known bias and quantization mode.
     #[cfg_attr(target_family = "wasm", inline(never))]
     fn project_batch(self, input: &[f32], output: &mut [f32]) {
-        self.project::<true>(input, output);
+        if !input.is_empty() {
+            self.project::<true>(input, output);
+        }
     }
 
     fn project<const BATCH: bool>(self, input: &[f32], output: &mut [f32]) {

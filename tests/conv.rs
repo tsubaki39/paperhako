@@ -14,8 +14,8 @@ fn grouped_convolution_with_dilation_and_padding() -> Result<()> {
     };
     let weights = [1., 1., 1., 1., 1., 0., 0., -1.];
     // The dense depthwise kernel and general grouped kernel must agree.
-    let half = PackedMatrix::new(&weights, 2, 4, DType::F16)?;
-    for matrix in [Matrix::new(&weights, 2, 4)?, half.as_matrix()] {
+    let half = PackedMatrix::new(&weights, [2, 4], DType::F16)?;
+    for matrix in [Matrix::new(&weights, [2, 4])?, half.as_matrix()] {
         let conv = Conv2d::grouped(matrix, window, 2)?;
         let mut g = Graph::new();
         let x = g.input([2, 3, 2])?;
@@ -32,7 +32,7 @@ fn grouped_convolution_with_dilation_and_padding() -> Result<()> {
 #[test]
 fn causal_stream_keeps_stride_phase_across_chunks() -> Result<()> {
     let input = [1., 2., 3., 4., 5., 6., 7., 8., 9.];
-    let w = Matrix::new(&[0.5, 1., 2.], 1, 3)?;
+    let w = Matrix::new(&[0.5, 1., 2.], [1, 3])?;
     let win = Window {
         stride: [2],
         dilation: [2],
@@ -41,7 +41,7 @@ fn causal_stream_keeps_stride_phase_across_chunks() -> Result<()> {
     .causal()?;
     let conv = Conv1d::new(w, win)?;
     let mut expected = [0.; 5];
-    conv.forward(Tensor::new(&input, [9, 1])?, &mut expected, &mut [0.; 6])?;
+    conv.forward_into(Tensor::new(&input, [9, 1])?, &mut expected, &mut [0.; 6])?;
     assert_eq!(expected, [2., 7., 13.5, 20.5, 27.5]);
 
     let mut stream = conv.stream()?;
@@ -63,7 +63,7 @@ fn pooling_and_pointwise() -> Result<()> {
     let x = Tensor::new(&[1., 2., 3., -1., 5., -2., 7., 0.], [2, 2, 2])?;
     let win = Window::new([2, 2]);
     let mut y = [0.; 2];
-    Pool2d::Average.forward(x, win, &mut y)?;
+    Pool2d::Average.forward_into(x, win, &mut y)?;
     assert_eq!(y, [4., -0.25]);
     let mut g = Graph::new();
     let input = g.input(x.shape())?;
@@ -74,10 +74,72 @@ fn pooling_and_pointwise() -> Result<()> {
         assert_eq!(step.operation, Operation::Pool2d(Pool2d::Max));
     })?;
     assert_eq!(pooled.as_slice()?, [7., 2.]);
-    let matrix = Matrix::new(&[0., 1., 1., 0.], 2, 2)?;
+    let matrix = Matrix::new(&[0., 1., 1., 0.], [2, 2])?;
     let conv = Conv2d::new(matrix, Window::new([1, 1]))?;
     let mut v = [0.; 8];
-    conv.forward(x, &mut v, &mut [])?;
+    conv.forward_into(x, &mut v, &mut [])?;
     assert_eq!(v, [2., 1., -1., 3., -2., 5., 0., 7.]);
+    Ok(())
+}
+
+#[test]
+fn allocated_convolution_and_pooling_match_reused_buffers() -> Result<()> {
+    use paperhako::Error;
+
+    let window = Window::new([2, 2])
+        .with_stride([2, 1])
+        .with_dilation([1, 2])
+        .with_symmetric_padding([0, 1]);
+    assert_eq!(window.padding, [[0, 0], [1, 1]]);
+    let weights = Matrix::from_rows(&[[1., 0., 0., -1.], [-1., 0., 0., 1.]])?;
+    let conv = Conv2d::new(weights, window)?;
+    let x = Tensor::new(&[1., 2., 3., 4., 5., 6.], [1, 2, 3, 1])?;
+    let owned = conv.forward(x)?;
+    assert_eq!(owned.dims(), [1, 1, 3, 2]);
+    assert_eq!(owned.as_slice(), [-5., 5., -5., 5., 2., -2.]);
+    let mut storage = [7.; 6];
+    let mut scratch = [0.; 12];
+    assert_eq!(
+        conv.forward_into(x, &mut storage, &mut scratch[..3])
+            .unwrap_err(),
+        Error::BufferTooSmall {
+            required: 4,
+            actual: 3
+        }
+    );
+    assert_eq!(storage, [7.; 6]);
+    let view = conv.forward_into(x, &mut storage, &mut scratch)?;
+    assert_eq!(view.dims(), owned.dims());
+    assert_eq!(view.as_slice()?, owned.as_slice());
+
+    let win = Window::new([1, 2]).with_padding([[0, 0], [1, 0]]);
+    let pooled = Pool2d::Average.forward(view, win)?;
+    let mut buf = [0.; 6];
+    let borrowed = Pool2d::Average.forward_into(view, win, &mut buf)?;
+    assert_eq!(borrowed.shape(), pooled.shape());
+    assert_eq!(borrowed.as_slice()?, pooled.as_slice());
+    assert_eq!(pooled.as_slice(), [-5., 5., -5., 5., -1.5, 1.5]);
+    Ok(())
+}
+
+#[test]
+fn streaming_reports_frames_and_validates_capacity_before_advancing() -> Result<()> {
+    use paperhako::Error;
+    let weights = Matrix::from_rows(&[[1., 1.], [-1., 1.]])?;
+    let window = Window::new([2]).with_stride([2]).causal()?;
+    let mut stream = Conv1d::new(weights, window)?.stream()?;
+    let mut out = [9.; 5];
+    let x = [1., 2., 3.];
+    assert_eq!(
+        stream.push(&x, &mut out[..3]),
+        Err(Error::BufferTooSmall {
+            required: 4,
+            actual: 3
+        })
+    );
+    assert_eq!(stream.output_frames(3), 2);
+    assert_eq!(stream.push(&x, &mut out)?, 2);
+    assert_eq!(out, [1., 1., 5., 1., 9.]);
+    assert_eq!(stream.output_frames(1), 0);
     Ok(())
 }

@@ -5,16 +5,28 @@ pub(crate) mod k;
 
 pub(crate) const BLOCK: usize = 32;
 
+/// Little-endian weight format used by [`crate::Matrix`] and [`crate::Gguf`].
+///
+/// Each row starts a new block. Locally packed matrices can use a partial
+/// final block, while GGUF requires whole blocks in every row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[allow(non_camel_case_types)]
 pub enum DType {
+    /// IEEE 754 single precision.
     F32,
+    /// IEEE 754 half precision.
     F16,
+    /// Bfloat16.
     BF16,
+    /// 32 signed 8-bit codes with a shared half-precision scale.
     Q8_0,
+    /// 32 packed 4-bit codes with a shared half-precision scale.
     Q4_0,
+    /// 256 values with 4-bit codes, group scales and minima.
     Q4_K,
+    /// 256 values with 5-bit codes, group scales and minima.
     Q5_K,
+    /// 256 values with 6-bit codes and signed group scales.
     Q6_K,
 }
 
@@ -27,6 +39,8 @@ impl TryFrom<u32> for DType {
 }
 
 impl DType {
+    /// Looks up a GGUF tensor type ID, returning [`Error::UnsupportedType`]
+    /// for unrecognized IDs. Also available via `DType::try_from(id)`.
     pub const fn from_gguf_id(id: u32) -> Result<Self> {
         match id {
             0 => Ok(Self::F32),
@@ -41,10 +55,12 @@ impl DType {
         }
     }
 
+    /// Whether a block encodes multiple values with shared scales.
     pub const fn is_quantized(self) -> bool {
         self.block_len() > 1
     }
 
+    /// Logical values per block, or one for floating-point formats.
     pub const fn block_len(self) -> usize {
         match self {
             Self::Q8_0 | Self::Q4_0 => BLOCK,
@@ -53,6 +69,7 @@ impl DType {
         }
     }
 
+    /// Bytes per block, including any scales and minima.
     pub const fn block_bytes(self) -> usize {
         match self {
             Self::F32 => 4,
@@ -65,6 +82,9 @@ impl DType {
         }
     }
 
+    /// Encoded length of one row, rounding up to a whole block.
+    ///
+    /// Returns an error for zero columns or an overflowing byte count.
     pub fn row_bytes(self, cols: usize) -> Result<usize> {
         if cols == 0 {
             return Err(Error::Shape);
@@ -72,18 +92,36 @@ impl DType {
         product(cols.div_ceil(self.block_len()), self.block_bytes())
     }
 
-    pub fn byte_len(self, rows: usize, cols: usize) -> Result<usize> {
+    /// Storage in bytes for `[rows, cols]`, including per-row padding.
+    ///
+    /// Fails for a zero dimension or an overflowing byte count.
+    ///
+    /// ```
+    /// use paperhako::DType;
+    /// // Each of the two rows needs two 18-byte blocks.
+    /// assert_eq!(DType::Q4_0.byte_len([2, 33])?, 72);
+    /// # Ok::<(), paperhako::Error>(())
+    /// ```
+    pub fn byte_len(self, [rows, cols]: [usize; 2]) -> Result<usize> {
         if rows == 0 {
             return Err(Error::Shape);
         }
         product(rows, self.row_bytes(cols)?)
     }
 
+    /// Encodes consecutive rows of `cols` values into an existing byte slice.
+    ///
+    /// # Errors
+    ///
+    /// Requires at least one complete nonempty row and exactly
+    /// [`Self::byte_len`] destination bytes. Quantized formats reject non-finite
+    /// inputs and scales outside the `f16` range. Earlier blocks may already
+    /// have been written if quantization fails.
     pub fn encode_into(self, data: &[f32], cols: usize, dst: &mut [u8]) -> Result<()> {
         if cols == 0 || data.is_empty() || !data.len().is_multiple_of(cols) {
             return Err(Error::Shape);
         }
-        check_len(dst.len(), self.byte_len(data.len() / cols, cols)?)?;
+        check_len(dst.len(), self.byte_len([data.len() / cols, cols])?)?;
         match self {
             Self::F32 => {
                 for (x, bytes) in data.iter().zip(dst.as_chunks_mut::<4>().0) {

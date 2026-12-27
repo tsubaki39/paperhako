@@ -54,12 +54,12 @@ fn wide() -> Result<()> {
     let x = data(k);
     let mut out = vec![0.; n];
     for dtype in [DType::F32, DType::F16, DType::Q8_0, DType::Q4_0] {
-        let row = PackedMatrix::new(&x, 1, k, dtype)?;
+        let row = PackedMatrix::new(&x, [1, k], dtype)?;
         let bytes = row.as_bytes().repeat(n);
-        let layer = Linear::new(Matrix::from_bytes(&bytes, dtype, n, k)?);
+        let layer = Linear::new(Matrix::from_bytes(&bytes, [n, k], dtype)?);
         time(&format!("wide {dtype:?} 1x{k}x{n}"), k * n, || {
             black_box(layer)
-                .forward_one(black_box(&x), black_box(&mut out))
+                .forward_one_into(black_box(&x), black_box(&mut out))
                 .unwrap();
         });
     }
@@ -83,19 +83,19 @@ fn streaming_weights() -> Result<()> {
         let w = data(k * n);
         let mut out = vec![0.; n];
         for dtype in [DType::F16, DType::BF16, DType::Q8_0, DType::Q4_0] {
-            let weights = PackedMatrix::new(&w, n, k, dtype)?;
+            let weights = PackedMatrix::new(&w, [n, k], dtype)?;
             let size = weights.as_bytes().len();
             let count = (BYTES / size).max(1);
             let bytes = weights.as_bytes().repeat(count);
             let layers = bytes
                 .chunks_exact(size)
-                .map(|b| Matrix::from_bytes(b, dtype, n, k).map(Linear::from))
+                .map(|b| Matrix::from_bytes(b, [n, k], dtype).map(Linear::from))
                 .collect::<Result<Vec<_>>>()?;
             let name = format!("stream {dtype:?} {count} layers 1x{k}x{n}");
             time(&name, count * k * n, || {
                 for layer in &layers {
                     black_box(layer)
-                        .forward_one(black_box(&input), black_box(&mut out))
+                        .forward_one_into(black_box(&input), black_box(&mut out))
                         .unwrap();
                 }
             });
@@ -153,11 +153,11 @@ fn main() -> Result<()> {
             DType::Q5_K,
             DType::Q6_K,
         ] {
-            let packed = PackedMatrix::new(&w, n, k, dtype)?;
+            let packed = PackedMatrix::new(&w, [n, k], dtype)?;
             let layer = Linear::new(&packed);
             time(&format!("linear {dtype:?} {m}x{k}x{n}"), m * k * n, || {
                 black_box(layer)
-                    .forward(black_box(&input), black_box(&mut output))
+                    .forward_into(black_box(&input), black_box(&mut output))
                     .unwrap();
             });
             if dtype == DType::F32 && matches!((m, k), (1, 512) | (16, 256)) {
@@ -165,10 +165,10 @@ fn main() -> Result<()> {
                 let offset = usize::from(bytes.as_ptr().cast::<f32>().is_aligned());
                 let region = &mut bytes[offset..offset + packed.as_bytes().len()];
                 region.copy_from_slice(packed.as_bytes());
-                let layer = Linear::new(Matrix::from_bytes(region, dtype, n, k)?);
+                let layer = Linear::new(Matrix::from_bytes(region, [n, k], dtype)?);
                 time(&format!("unaligned F32 {m}x{k}x{n}"), m * k * n, || {
                     black_box(layer)
-                        .forward(black_box(&input), black_box(&mut output))
+                        .forward_into(black_box(&input), black_box(&mut output))
                         .unwrap();
                 });
             }
@@ -181,7 +181,7 @@ fn main() -> Result<()> {
                 m * k * n,
                 || {
                     black_box(layer)
-                        .forward(black_box(&input), black_box(&mut output))
+                        .forward_into(black_box(&input), black_box(&mut output))
                         .unwrap();
                 },
             );
@@ -190,12 +190,12 @@ fn main() -> Result<()> {
             let a = Tensor::new(&input, [m, k])?;
             let b = Tensor::new(&w, [k, n])?;
             time(&format!("matmul F32 {m}x{k}x{n}"), m * k * n, || {
-                ops::matmul(black_box(a), black_box(b), black_box(&mut output)).unwrap();
+                ops::matmul_into(black_box(a), black_box(b), black_box(&mut output)).unwrap();
             });
         }
     }
 
-    let attn = Attention::new(4, 2, 64)?;
+    let attn = Attention::grouped(4, 2, 64)?;
     let q = data(256);
     let k = data(128);
     let v = data(128);
@@ -230,11 +230,11 @@ fn main() -> Result<()> {
     let input = data(32 * 32 * 32);
     let x = Tensor::new(&input, [32, 32, 32])?;
     let weights = data(32 * 9);
-    let depth = Conv2d::grouped(Matrix::new(&weights, 32, 9)?, win, 32)?;
+    let depth = Conv2d::grouped(Matrix::new(&weights, [32, 9])?, win, 32)?;
     let mut out = vec![0.; input.len()];
     time("conv depthwise 32x32x32 3x3", input.len() * 9, || {
         depth
-            .forward(black_box(x), black_box(&mut out), &mut [])
+            .forward_into(black_box(x), black_box(&mut out), &mut [])
             .unwrap();
     });
 
@@ -269,7 +269,7 @@ fn parallel() -> Result<()> {
         let w = data(n * k);
         let mut out = vec![0.; m * n];
         for dtype in [DType::F32, DType::F16, DType::Q8_0, DType::Q4_0] {
-            let packed = PackedMatrix::new(&w, n, k, dtype)?;
+            let packed = PackedMatrix::new(&w, [n, k], dtype)?;
             let layer = Linear::new(&packed);
             for pool in [None, Some(&pools[0]), Some(&pools[1])] {
                 let threads = pool.map_or(1, ThreadPool::num_threads);
@@ -277,7 +277,7 @@ fn parallel() -> Result<()> {
                 let name = format!("parallel {dtype:?} {m}x{k}x{n} t={threads}");
                 let mut run = || {
                     black_box(layer)
-                        .forward(black_box(&input), black_box(&mut out))
+                        .forward_into(black_box(&input), black_box(&mut out))
                         .unwrap();
                 };
                 time(&name, m * k * n, &mut run);

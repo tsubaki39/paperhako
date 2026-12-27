@@ -6,6 +6,20 @@ mod worker;
 #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
 pub(crate) use parallel::{Team, Work};
 
+/// A reusable group of inference workers including the calling thread.
+///
+/// The default pool runs on the caller alone. Enable the `parallel` feature
+/// on a native target and attach a pool to [`crate::Linear::with_thread_pool`]
+/// to distribute large projections. Small or contended jobs can run serially.
+///
+/// ```
+/// use paperhako::{Linear, ThreadPool};
+///
+/// let pool = ThreadPool::new(2)?;
+/// let layer = Linear::from_rows(&[[1., 2.]])?.with_thread_pool(&pool);
+/// assert_eq!(layer.forward(&[1., 1.])?, [3.]);
+/// # Ok::<(), paperhako::Error>(())
+/// ```
 #[derive(Default)]
 pub struct ThreadPool {
     #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
@@ -23,6 +37,11 @@ impl fmt::Debug for ThreadPool {
 }
 
 impl ThreadPool {
+    /// Requests up to `threads` participants, including the calling thread.
+    ///
+    /// Without `parallel` or on WebAssembly, positive requests produce a
+    /// single-thread pool. Zero threads, failed allocation and worker startup
+    /// failures return errors.
     pub fn new(threads: usize) -> Result<Self> {
         if threads == 0 {
             return Err(Error::Invalid("thread count must be positive"));
@@ -45,6 +64,7 @@ impl ThreadPool {
         Ok(Self::default())
     }
 
+    /// Maximum parallelism of this pool, always at least one.
     pub fn num_threads(&self) -> usize {
         #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
         return self.helpers + 1;
@@ -52,6 +72,11 @@ impl ThreadPool {
         1
     }
 
+    /// Runs `f` on the caller, lowering the scheduling threshold for a
+    /// sequence of operations already configured to use this pool.
+    ///
+    /// Layers still need [`crate::Linear::with_thread_pool`]. This hint
+    /// applies only for the dynamic extent of `f`.
     pub fn install<R>(&self, f: impl FnOnce() -> R) -> R {
         #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
         let _scope = parallel::Scope::enter(self);

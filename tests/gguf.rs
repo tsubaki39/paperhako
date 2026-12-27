@@ -36,7 +36,7 @@ fn model(bias: &str, offset: u64) -> Vec<u8> {
     let mut data = [-8.; 64];
     data[32..].fill(4.);
     v.extend(
-        PackedMatrix::new(&data, 2, 32, DType::Q4_0)
+        PackedMatrix::new(&data, [2, 32], DType::Q4_0)
             .unwrap()
             .as_bytes(),
     );
@@ -68,7 +68,7 @@ fn unaligned_model_borrows_weights_and_bias() -> Result<()> {
     assert_eq!(rows[32..], [-8.; 32]);
     let mut out = [0.; 2];
     g.linear_with_bias("w", "b")?
-        .forward_one(&[1.; 32], &mut out)?;
+        .forward_one_into(&[1.; 32], &mut out)?;
     assert_eq!(out, [-255.5, 129.]);
     assert!(g.linear_with_bias("w", "missing").is_err());
     Ok(())
@@ -120,8 +120,26 @@ fn mapped_weights_share_storage_and_check_ranges()
     let offset = mapped.as_bytes().len() - 56;
     let w = mapped.gguf()?.weight("w")?;
     assert_eq!(w.as_bytes().as_ptr(), mapped.as_bytes()[offset..].as_ptr());
-    assert!(mapped.matrix(usize::MAX, DType::F16, 1, 1).is_err());
+    assert!(mapped.matrix(usize::MAX, [1, 1], DType::F16).is_err());
     drop(mapped);
     fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn optional_and_required_lookups_and_decoding() -> Result<()> {
+    let bytes = model("b", 48);
+    let model = Gguf::parse(&bytes)?;
+    assert!(model.get_weight("fc.weight").is_none());
+    let missing = model.weight("fc.weight").unwrap_err();
+    assert_eq!(missing, Error::MissingWeight("fc.weight".into()));
+    assert!(missing.to_string().contains("fc.weight"));
+    let bias = model.get_weight("b").unwrap();
+    assert_eq!(bias.decode()?.dims(), [2]);
+    assert_eq!(bias.decode()?.as_slice(), [0.5, 1.]);
+    assert_eq!(bias.as_matrix().decode()?.dims(), [1, 2]);
+    let layer = model.linear_with_bias("w", "b")?;
+    drop(model);
+    assert_eq!(layer.forward(&[1.; 32])?, [-255.5, 129.]);
     Ok(())
 }

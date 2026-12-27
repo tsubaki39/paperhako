@@ -1,25 +1,61 @@
+//! Zero-copy access to little-endian GGUF v2 and v3 models.
+//!
+//! [`Gguf`] owns a searchable descriptor table. Metadata strings, array
+//! contents and [`Weight`] data borrow the original bytes, so a layer may
+//! outlive the descriptor table as long as the bytes are still available.
+//!
+//! ```no_run
+//! use paperhako::{Gguf, Linear, Result};
+//!
+//! fn classifier(bytes: &[u8]) -> Result<Linear<'_>> {
+//!     let model = Gguf::parse(bytes)?;
+//!     model.linear_with_bias("fc.weight", "fc.bias")
+//! }
+//! # fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+//! let bytes = std::fs::read("model.gguf")?;
+//! let layer = classifier(&bytes)?;
+//! let logits = layer.forward(&vec![1.; layer.input_size()])?;
+//! # Ok(())
+//! # }
+//! ```
+
 use crate::error::product;
-use crate::{DType, Error, Linear, Matrix, Result, Shape, Tensor};
+use crate::{DType, Error, Linear, Matrix, Result, Shape, Tensor, TensorBuf};
 use core::fmt;
 use core::iter::FusedIterator;
 
+/// One typed metadata value. Strings and arrays borrow the model bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Value<'a> {
+    /// Unsigned 8-bit integer.
     U8(u8),
+    /// Signed 8-bit integer.
     I8(i8),
+    /// Unsigned 16-bit integer.
     U16(u16),
+    /// Signed 16-bit integer.
     I16(i16),
+    /// Unsigned 32-bit integer.
     U32(u32),
+    /// Signed 32-bit integer.
     I32(i32),
+    /// Single-precision number.
     F32(f32),
+    /// Boolean flag.
     Bool(bool),
+    /// UTF-8 text.
     String(&'a str),
+    /// Homogeneous array of scalar values.
     Array(Array<'a>),
+    /// Unsigned 64-bit integer.
     U64(u64),
+    /// Signed 64-bit integer.
     I64(i64),
+    /// Double-precision number.
     F64(f64),
 }
 
+/// A borrowed metadata array whose elements are decoded during iteration.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Array<'a> {
     kind: u32,
@@ -28,14 +64,17 @@ pub struct Array<'a> {
 }
 
 impl<'a> Array<'a> {
+    /// Number of elements in the array.
     pub fn len(self) -> usize {
         self.len
     }
 
+    /// Whether the array contains no elements.
     pub fn is_empty(self) -> bool {
         self.len == 0
     }
 
+    /// Iterates over the array in file order without allocating.
     pub fn iter(&self) -> ArrayIter<'a> {
         ArrayIter(*self)
     }
@@ -50,6 +89,7 @@ impl fmt::Debug for Array<'_> {
     }
 }
 
+/// An exact-size iterator over the values in an [`Array`].
 #[derive(Clone, Debug)]
 pub struct ArrayIter<'a>(Array<'a>);
 
@@ -94,6 +134,9 @@ impl<'a> IntoIterator for &Array<'a> {
     }
 }
 
+/// A named, validated tensor in a GGUF file.
+///
+/// Shapes use row-major order, reversing the dimensions stored in the file.
 #[derive(Clone, Copy)]
 pub struct Weight<'a> {
     name: &'a str,
@@ -104,43 +147,59 @@ pub struct Weight<'a> {
 }
 
 impl<'a> Weight<'a> {
+    /// Tensor name as stored in the model.
     pub fn name(self) -> &'a str {
         self.name
     }
 
+    /// Logical dimensions with the contiguous axis last.
     pub fn shape(self) -> Shape {
         self.shape
     }
 
+    /// Storage format of the tensor data.
     pub fn dtype(self) -> DType {
         self.dtype
     }
 
+    /// Encoded tensor payload, excluding file alignment padding.
     pub fn as_bytes(self) -> &'a [u8] {
         self.data
     }
 
+    /// Borrows a matrix by flattening all axes except the last into rows.
+    ///
+    /// A vector becomes a single row and a scalar becomes a `[1, 1]` matrix.
     pub fn as_matrix(self) -> Matrix<'a> {
         let cols = self.shape.row_len();
         // All row and byte lengths are validated by Gguf::parse.
         Matrix::from_bytes(
             self.data,
+            [self.shape.element_count() / cols, cols],
             self.dtype,
-            self.shape.element_count() / cols,
-            cols,
         )
-        .unwrap_or_else(|_| unreachable!())
+        .expect("GGUF parsing validated the shape and encoded length")
     }
 
+    /// Borrows native `f32` data when the format and alignment permit it.
     pub fn as_f32(self) -> Option<&'a [f32]> {
         self.as_matrix().as_f32()
     }
 
+    /// Borrows the original shape if [`Self::as_f32`] succeeds.
     pub fn as_tensor(self) -> Option<Tensor<'a>> {
         self.as_f32()
             .map(|values| Tensor::contiguous(values, self.shape))
     }
 
+    /// Decodes any supported weight format into a new tensor of the original shape.
+    pub fn decode(self) -> Result<TensorBuf> {
+        let mut out = TensorBuf::zeros(self.shape)?;
+        self.copy_to(out.as_mut_slice())?;
+        Ok(out)
+    }
+
+    /// Decodes values into a slice matching the logical element count.
     pub fn copy_to(self, out: &mut [f32]) -> Result<()> {
         self.as_matrix().copy_to(out)
     }
@@ -168,6 +227,10 @@ impl fmt::Debug for Weight<'_> {
     }
 }
 
+/// Parsed model metadata and weights, indexed by name.
+///
+/// Loading allocates descriptors but keeps tensor payloads in the original
+/// byte slice. Even unaligned data can be used directly for inference.
 pub struct Gguf<'a> {
     version: u32,
     alignment: usize,
@@ -187,6 +250,13 @@ impl fmt::Debug for Gguf<'_> {
 }
 
 impl<'a> Gguf<'a> {
+    /// Validates a complete little-endian GGUF v2 or v3 byte slice.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsupported versions, metadata and tensor formats, malformed
+    /// descriptors, duplicate names, incomplete blocks, overlapping ranges
+    /// and truncated data. Also reports size overflow and allocation failure.
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
         let mut reader = Reader(bytes);
         if reader.take(4)? != b"GGUF" {
@@ -272,7 +342,7 @@ impl<'a> Gguf<'a> {
                 if begin < end {
                     return Err(Error::Format("overlapping tensors"));
                 }
-                let len = w.dtype.byte_len(1, w.shape.element_count())?;
+                let len = w.dtype.byte_len([1, w.shape.element_count()])?;
                 end = begin.checked_add(len).ok_or(Error::Overflow)?;
                 w.data = bytes
                     .get(begin..end)
@@ -291,18 +361,22 @@ impl<'a> Gguf<'a> {
         })
     }
 
+    /// GGUF version from the header.
     pub fn version(&self) -> u32 {
         self.version
     }
 
+    /// Alignment of tensor offsets in bytes, defaulting to 32.
     pub fn alignment(&self) -> usize {
         self.alignment
     }
 
+    /// Metadata entries sorted by key.
     pub fn metadata(&self) -> &[(&'a str, Value<'a>)] {
         &self.metadata
     }
 
+    /// Looks up a metadata key, returning `None` if absent.
     pub fn value(&self, key: &str) -> Option<Value<'a>> {
         self.metadata
             .binary_search_by(|(name, _)| name.cmp(&key))
@@ -310,26 +384,38 @@ impl<'a> Gguf<'a> {
             .map(|i| self.metadata[i].1)
     }
 
+    /// Tensor descriptors sorted by name.
     pub fn weights(&self) -> &[Weight<'a>] {
         &self.weights
     }
 
-    pub fn weight(&self, name: &str) -> Result<Weight<'a>> {
-        let i = self
-            .weights
+    /// Looks up an optional weight without allocating on a miss.
+    pub fn get_weight(&self, name: &str) -> Option<Weight<'a>> {
+        self.weights
             .binary_search_by(|w| w.name.cmp(name))
-            .map_err(|_| Error::Invalid("weight not found"))?;
-        Ok(self.weights[i])
+            .ok()
+            .map(|i| self.weights[i])
     }
 
+    /// Looks up a required tensor or returns [`Error::MissingWeight`] with its name.
+    pub fn weight(&self, name: &str) -> Result<Weight<'a>> {
+        self.get_weight(name)
+            .ok_or_else(|| Error::MissingWeight(name.to_owned()))
+    }
+
+    /// Looks up a required weight as a [flattened matrix](Weight::as_matrix).
     pub fn matrix(&self, name: &str) -> Result<Matrix<'a>> {
         Ok(self.weight(name)?.as_matrix())
     }
 
+    /// Borrows the named weight as a projection without a bias.
     pub fn linear(&self, weight: &str) -> Result<Linear<'a>> {
         Ok(Linear::new(self.weight(weight)?))
     }
 
+    /// Borrows a projection and bias by their exact tensor names.
+    ///
+    /// Both must exist. The bias must satisfy [`Linear::with_bias_matrix`].
     pub fn linear_with_bias(&self, weight: &str, bias: &str) -> Result<Linear<'a>> {
         self.linear(weight)?.with_bias_matrix(self.weight(bias)?)
     }

@@ -50,7 +50,7 @@ fn pooled_graph_keeps_user_callbacks_on_the_caller() -> Result<()> {
     let pool = ThreadPool::new(2)?;
     let caller = std::thread::current().id();
     let weights = vec![1.; 384 * 384];
-    let layer = Linear::new(Matrix::new(&weights, 384, 384)?).with_thread_pool(&pool);
+    let layer = Linear::new(Matrix::new(&weights, [384, 384])?).with_thread_pool(&pool);
     for custom in [false, true] {
         let mut g = Graph::new();
         let x = g.input([384])?;
@@ -71,5 +71,98 @@ fn pooled_graph_keeps_user_callbacks_on_the_caller() -> Result<()> {
             assert_eq!(std::thread::current().id(), caller);
         })?;
     }
+    Ok(())
+}
+
+#[test]
+fn sessions_share_the_plan_but_own_their_outputs() -> Result<()> {
+    use paperhako::{Linear, Session};
+
+    fn build(weights: &[[f32; 2]]) -> Result<Session<'_>> {
+        let mut graph = Graph::new();
+        let x = graph.input([2])?;
+        let y = graph.linear(x, Linear::from_rows(weights)?)?;
+        graph.compile(y)?.session()
+    }
+
+    let weights = [[1., -1.], [2., 1.]];
+    let mut first = build(&weights)?;
+    let mut second = first.plan().session()?;
+    assert_eq!(
+        first.plan().inputs().as_ptr(),
+        second.plan().inputs().as_ptr()
+    );
+    assert_eq!(first.plan().output_shapes()[0].dims(), [2]);
+
+    let a = first.run_one(&[2., 1.])?;
+    let b = second.run_one(&[3., 5.])?;
+    assert_ne!(a.as_ptr(), b.as_ptr());
+    assert_eq!(a, [1., 5.]);
+    assert_eq!(b, [-2., 11.]);
+    drop(first);
+    assert_eq!(second.run_one(&[1., 1.])?, [0., 3.]);
+    Ok(())
+}
+
+#[test]
+fn single_output_validates_input_count_and_preserves_aliases() -> Result<()> {
+    let mut graph = Graph::new();
+    let x = graph.input([2])?;
+    let mut identity = graph.compile(x)?.session()?;
+    let row = [3., 4.];
+    assert_eq!(identity.run_one(&row)?.as_ptr(), row.as_ptr());
+    assert_eq!(
+        identity.run_one(&row[..1]),
+        Err(Error::Length {
+            expected: 2,
+            actual: 1
+        })
+    );
+
+    let mut g = Graph::new();
+    let a = g.input([2])?;
+    let b = g.input([2])?;
+    let sum = g.add(a, b)?;
+    let plan = g.compile(sum)?;
+    let mut session = plan.session()?;
+    assert_eq!(
+        session.run_one(&row),
+        Err(Error::Length {
+            expected: 2,
+            actual: 1
+        })
+    );
+    assert_eq!(session.run(&[&row, &row])?[0].as_slice()?, [6., 8.]);
+    assert_eq!(
+        plan.run(&[&row, &row], &mut [0.]).unwrap_err(),
+        Error::BufferTooSmall {
+            required: 2,
+            actual: 1
+        }
+    );
+    assert!(Graph::new().compile([]).is_err());
+    Ok(())
+}
+
+#[test]
+fn custom_errors_stop_observation_and_leave_the_session_reusable() -> Result<()> {
+    let mut g = Graph::new();
+    let x = g.input([1])?;
+    let a = g.custom(x, [1], 3, |src, dst, scratch| {
+        assert_eq!(scratch.len(), 3);
+        if src[0] < 0. {
+            return Err(Error::Invalid("negative input"));
+        }
+        scratch.fill(src[0]);
+        dst[0] = scratch.iter().sum();
+        Ok(())
+    })?;
+    let b = g.activation(a, Activation::Relu)?;
+    let mut session = g.compile(b)?.session()?;
+    let err = session
+        .run_observed(&[&[-1.]], |_, _| panic!("failed step observed"))
+        .unwrap_err();
+    assert_eq!(err, Error::Invalid("negative input"));
+    assert_eq!(session.run_one(&[2.])?, [6.]);
     Ok(())
 }

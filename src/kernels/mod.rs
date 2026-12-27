@@ -15,15 +15,24 @@ const NEON_FMA: bool = cfg!(all(
     target_feature = "neon"
 ));
 
+/// Primary kernel family reported by [`backend`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Backend {
+    /// Portable Rust implementation.
     Scalar,
+    /// x86-64 with AVX2, FMA and F16C. Some kernels also use AVX-512 when available.
     Avx2,
+    /// `AArch64` with NEON.
     Neon,
+    /// WebAssembly with SIMD128.
     WasmSimd128,
 }
 
+/// Returns the primary kernel family available for this build and CPU.
+///
+/// Disabling the `simd` feature selects [`Backend::Scalar`]. Individual
+/// operations may still choose a scalar path for small inputs.
 #[inline]
 pub fn backend() -> Backend {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]

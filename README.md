@@ -19,10 +19,10 @@ cargo add paperhako
 ```
 
 ```rust
-use paperhako::{DType, Graph, Linear, PackedMatrix, Result, nn::Activation};
+use paperhako::{Activation, DType, Graph, Linear, PackedMatrix, Result};
 
 fn main() -> Result<()> {
-    let weights = PackedMatrix::new(&[0.25; 64 * 64], 64, 64, DType::Q4_0)?;
+    let weights = PackedMatrix::from_rows(&[[0.25; 64]; 64], DType::Q4_0)?;
     let layer = Linear::new(&weights).with_activation(Activation::Silu);
 
     let mut graph = Graph::new();
@@ -30,12 +30,11 @@ fn main() -> Result<()> {
     let h = graph.linear(x, layer)?;
     let y = graph.add(x, h)?;
 
-    let plan = graph.compile([y])?;
-    let mut session = plan.session()?;
+    let mut session = graph.compile(y)?.session()?;
 
     let input = [1.0; 64];
-    let [out] = session.run(&[&input])?;
-    println!("{:?}", out.as_slice()?);
+    let out = session.run_one(&input)?;
+    println!("{out:?}");
     Ok(())
 }
 ```
@@ -45,7 +44,7 @@ Or load weights from GGUF directly:
 ```rust
 let model = paperhako::Gguf::parse(&bytes)?;
 let layer = model.linear_with_bias("fc.weight", "fc.bias")?;
-layer.forward_one(&input, &mut out)?;
+let out = layer.forward(&input)?;
 ```
 
 ## Features
@@ -58,7 +57,7 @@ layer.forward_one(&input, &mut out)?;
 
 Measured on an Intel Core i5-11320H (4C/8T, Linux x86-64).
 
-Single-thread `Linear::forward` (µs/call):
+Single-thread `Linear::forward_into` (µs/call):
 
 | M×K×N | F32 | F16 | BF16 | Q8_0 | Q4_0 |
 | --- | ---: | ---: | ---: | ---: | ---: |

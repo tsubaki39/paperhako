@@ -7,13 +7,13 @@ use paperhako::{
 
 #[test]
 fn causal_and_additive_attention_masks() -> Result<()> {
-    let attention = Attention::new(2, 1, 1)?;
+    let attention = Attention::grouped(2, 1, 1)?;
     let query = [0., 0., std::f32::consts::LN_2, 0.];
     let keys = [0., 1., 2.];
     let values = [1., 2., 6.];
     let mut out = [0.; 4];
     let mut scores = [0.; 3];
-    attention.forward(
+    attention.forward_into(
         &query,
         &keys,
         &values,
@@ -26,15 +26,15 @@ fn causal_and_additive_attention_masks() -> Result<()> {
     let neg = f32::NEG_INFINITY;
     let bias = [0., neg, 0., neg, neg, neg];
     let mask = AttentionMask::Additive(Tensor::new(&bias, [2, 3])?);
-    attention.forward(&query, &keys, &values, mask, &mut out, &mut scores)?;
+    attention.forward_into(&query, &keys, &values, mask, &mut out, &mut scores)?;
     close(&out, &[3.5, 3.5, 0., 0.], 1e-6);
-    assert!(Attention::new(3, 2, 4).is_err());
+    assert!(Attention::grouped(3, 2, 4).is_err());
     Ok(())
 }
 
 #[test]
 fn grouped_kv_cache_matches_visible_window_after_wrap_and_rewind() -> Result<()> {
-    let attn = Attention::new(4, 2, 17)?;
+    let attn = Attention::grouped(4, 2, 17)?;
     let width = attn.kv_width();
     let q = data(attn.query_width(), 5);
     let keys = data(width * 4, 7);
@@ -62,7 +62,7 @@ fn grouped_kv_cache_matches_visible_window_after_wrap_and_rewind() -> Result<()>
             }
             assert_eq!(cache.position(), end as u64);
             let range = width..end * width;
-            attn.forward(
+            attn.forward_into(
                 &q,
                 &k[range.clone()],
                 &v[range],
@@ -82,7 +82,7 @@ fn grouped_kv_cache_matches_visible_window_after_wrap_and_rewind() -> Result<()>
 #[test]
 fn parallel_attention_with_bounded_scratch() -> Result<()> {
     let pool = paperhako::ThreadPool::new(3)?;
-    let attn = Attention::new(5, 1, 65)?;
+    let attn = Attention::grouped(5, 1, 65)?;
     let mut cache = attn.cache_with_dtype(171, DType::F16)?;
     let width = attn.kv_width();
     for row in data(173 * 2 * width, 39).chunks_exact(2 * width) {
@@ -123,18 +123,82 @@ fn rope_layouts_and_position() -> Result<()> {
 
 #[test]
 fn gru_reset_after_bias_and_lstm_gates() -> Result<()> {
-    let xw = Linear::new(Matrix::new(&[0., 0., 1.], 3, 1)?).with_bias(&[0., 0., 0.3])?;
-    let hw = Linear::new(Matrix::new(&[0., 0., 2.], 3, 1)?).with_bias(&[0., 0., -0.2])?;
+    let xw = Linear::new(Matrix::new(&[0., 0., 1.], [3, 1])?).with_bias(&[0., 0., 0.3])?;
+    let hw = Linear::new(Matrix::new(&[0., 0., 2.], [3, 1])?).with_bias(&[0., 0., -0.2])?;
     let mut gru = Recurrent::gru(xw, hw)?;
     gru.state_mut()[0] = 0.2;
     let expected = 0.1 + 0.5 * (0.7_f32 + 0.3 + 0.5 * (2. * 0.2 - 0.2)).tanh();
     close(gru.step(&[0.7])?, &[expected], 1e-6);
-    let xw = Matrix::new(&[0., 0., 1., 0.], 4, 1)?;
-    let hw = Matrix::new(&[0.; 4], 4, 1)?;
+    let xw = Matrix::new(&[0., 0., 1., 0.], [4, 1])?;
+    let hw = Matrix::new(&[0.; 4], [4, 1])?;
     let mut lstm = Recurrent::lstm(xw, hw)?;
     lstm.state_mut()[1] = 0.3;
     let cell = 0.15 + 0.5 * 1.0_f32.tanh();
     close(lstm.step(&[1.])?, &[0.5 * cell.tanh()], 1e-6);
     close(lstm.state(), &[0.5 * cell.tanh(), cell], 1e-6);
+    Ok(())
+}
+
+#[test]
+fn multihead_attention_matches_grouped_and_checks_score_capacity() -> Result<()> {
+    use paperhako::Error;
+    let attn = Attention::new(2, 2)?;
+    let grouped = Attention::grouped(2, 2, 2)?;
+    let query = [0.; 8];
+    let values = [1., 2., 3., 4., 5., 6., 7., 8.];
+    let expected = attn.forward(&query, &query, &values, AttentionMask::Causal)?;
+    assert_eq!(expected, [1., 2., 3., 4., 3., 4., 5., 6.]);
+    let mut out = [9.; 8];
+    let mut scratch = [7.; 3];
+    let mask = AttentionMask::Causal;
+    assert_eq!(
+        grouped.forward_into(&query, &query, &values, mask, &mut out, &mut scratch[..1]),
+        Err(Error::BufferTooSmall {
+            required: 2,
+            actual: 1
+        })
+    );
+    assert_eq!(out, [9.; 8]);
+    grouped.forward_into(&query, &query, &values, mask, &mut out, &mut scratch)?;
+    assert_eq!(expected, out);
+    assert_eq!(scratch[2], 7.);
+    assert_eq!(
+        attn.forward(&query, &query[..4], &values[..4], mask),
+        Err(Error::Shape)
+    );
+    let mut cache = attn.cache(2)?;
+    assert!(
+        cache
+            .step(&query, &query[..4], &values[..4], &mut out)
+            .is_err()
+    );
+    assert!(cache.is_empty());
+    assert_eq!(cache.position(), 0);
+    Ok(())
+}
+
+#[test]
+fn recurrent_sequences_preserve_state_on_length_errors() -> Result<()> {
+    let input = Matrix::from_rows(&[[0., 0.], [0., 0.], [1., 1.], [0., 0.]])?;
+    let recurrent = Matrix::from_rows(&[[0.]; 4])?;
+    let mut cell = Recurrent::lstm(input, recurrent)?;
+    cell.hidden_mut()[0] = 0.25;
+    cell.cell_mut().unwrap()[0] = 0.5;
+    assert_eq!(cell.cell().unwrap(), [0.5]);
+    let x = [1., 2., 3., 4.];
+    assert!(cell.forward(&x[..3]).is_err());
+    assert!(cell.forward_into(&x, &mut [0.]).is_err());
+    assert_eq!(cell.state(), [0.25, 0.5]);
+    let sequence = cell.forward(&x)?;
+    cell.reset();
+    cell.state_mut().copy_from_slice(&[0.25, 0.5]);
+    let mut out = [0.; 2];
+    cell.forward_into(&x, &mut out)?;
+    close(&sequence, &out, 1e-6);
+    assert_eq!(cell.hidden(), &out[1..]);
+
+    let mut gru = Recurrent::gru(input.slice_rows(..3)?, recurrent.slice_rows(..3)?)?;
+    assert!(gru.cell().is_none());
+    assert!(gru.cell_mut().is_none());
     Ok(())
 }

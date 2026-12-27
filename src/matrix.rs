@@ -1,7 +1,7 @@
 use crate::error::{check_len, filled, product};
 use crate::quant::decode_row;
 use crate::tensor::checked_range;
-use crate::{DType, Error, Result};
+use crate::{DType, Error, Result, Tensor, TensorBuf};
 use core::fmt;
 use core::ops::{Range, RangeBounds};
 
@@ -16,6 +16,20 @@ pub(crate) enum Storage<'a> {
     Encoded(DType, &'a [u8]),
 }
 
+/// A borrowed row-major weight matrix, optionally encoded or quantized.
+///
+/// The shape is always `[rows, cols]`. For a [`crate::Linear`] layer this
+/// means `[outputs, inputs]`. Cloning a matrix copies only the view.
+///
+/// ```
+/// use paperhako::Matrix;
+///
+/// let weights = Matrix::from_rows(&[[1., 2.], [3., 4.], [5., 6.]])?;
+/// let mut selected = [0.; 4];
+/// weights.gather(&[2, 0], &mut selected)?;
+/// assert_eq!(selected, [5., 6., 1., 2.]);
+/// # Ok::<(), paperhako::Error>(())
+/// ```
 #[derive(Clone, Copy)]
 pub struct Matrix<'a> {
     pub(crate) storage: Storage<'a>,
@@ -25,7 +39,10 @@ pub struct Matrix<'a> {
 }
 
 impl<'a> Matrix<'a> {
-    pub fn new(data: &'a [f32], rows: usize, cols: usize) -> Result<Self> {
+    /// Borrows native `f32` values with shape `[rows, cols]`.
+    ///
+    /// Both dimensions must be positive and their product must equal `data.len()`.
+    pub fn new(data: &'a [f32], [rows, cols]: [usize; 2]) -> Result<Self> {
         if rows == 0 || cols == 0 {
             return Err(Error::Shape);
         }
@@ -38,24 +55,38 @@ impl<'a> Matrix<'a> {
         })
     }
 
-    #[cfg(target_endian = "little")]
-    pub fn from_f16(data: &'a [f16], rows: usize, cols: usize) -> Result<Self> {
-        Self::from_bytes(data.as_bytes(), DType::F16, rows, cols)
+    /// Borrows a slice of fixed-width rows. Both dimensions must be nonzero.
+    pub fn from_rows<const C: usize>(rows: &'a [[f32; C]]) -> Result<Self> {
+        Self::new(rows.as_flattened(), [rows.len(), C])
     }
 
+    /// Borrows a nonempty row-major `f16` matrix of exactly the given shape.
     #[cfg(target_endian = "little")]
-    pub fn from_bf16(data: &'a [bf16], rows: usize, cols: usize) -> Result<Self> {
-        Self::from_bytes(data.as_bytes(), DType::BF16, rows, cols)
+    pub fn from_f16(data: &'a [f16], dims: [usize; 2]) -> Result<Self> {
+        Self::from_bytes(data.as_bytes(), dims, DType::F16)
     }
 
-    pub fn from_bytes(bytes: &'a [u8], dtype: DType, rows: usize, cols: usize) -> Result<Self> {
-        check_len(bytes.len(), dtype.byte_len(rows, cols)?)?;
+    /// Borrows a nonempty row-major `bf16` matrix of exactly the given shape.
+    #[cfg(target_endian = "little")]
+    pub fn from_bf16(data: &'a [bf16], dims: [usize; 2]) -> Result<Self> {
+        Self::from_bytes(data.as_bytes(), dims, DType::BF16)
+    }
+
+    /// Borrows little-endian encoded rows without copying or requiring alignment.
+    ///
+    /// # Errors
+    ///
+    /// The dimensions must be positive, the element count must fit in `usize`,
+    /// and `bytes` must contain exactly [`DType::byte_len`] bytes, including
+    /// any padding in each row's final quantization block.
+    pub fn from_bytes(bytes: &'a [u8], [rows, cols]: [usize; 2], dtype: DType) -> Result<Self> {
+        check_len(bytes.len(), dtype.byte_len([rows, cols])?)?;
         product(rows, cols)?;
         #[cfg(target_endian = "little")]
         if dtype == DType::F32
             && let Ok(floats) = <[f32]>::ref_from_bytes(bytes)
         {
-            return Self::new(floats, rows, cols);
+            return Self::new(floats, [rows, cols]);
         }
         Ok(Self {
             storage: Storage::Encoded(dtype, bytes),
@@ -65,6 +96,7 @@ impl<'a> Matrix<'a> {
         })
     }
 
+    /// Storage format of this matrix.
     pub fn dtype(self) -> DType {
         match self.storage {
             Storage::F32(_) => DType::F32,
@@ -72,18 +104,27 @@ impl<'a> Matrix<'a> {
         }
     }
 
+    /// Dimensions as `[rows, cols]`.
+    pub fn dims(self) -> [usize; 2] {
+        [self.rows, self.cols]
+    }
+
+    /// Number of rows.
     pub fn rows(self) -> usize {
         self.rows
     }
 
+    /// Number of logical values per row, excluding any padding.
     pub fn cols(self) -> usize {
         self.cols
     }
 
+    /// Bytes occupied by all rows, including block padding.
     pub fn byte_len(self) -> usize {
         self.rows * self.row_bytes
     }
 
+    /// Borrows native, aligned `f32` data if available without decoding.
     pub fn as_f32(self) -> Option<&'a [f32]> {
         match self.storage {
             Storage::F32(data) => Some(data),
@@ -91,6 +132,7 @@ impl<'a> Matrix<'a> {
         }
     }
 
+    /// Borrows aligned `f16` data if available without decoding.
     #[cfg(target_endian = "little")]
     pub fn as_f16(self) -> Option<&'a [f16]> {
         match self.storage {
@@ -99,6 +141,7 @@ impl<'a> Matrix<'a> {
         }
     }
 
+    /// Borrows aligned `bf16` data if available without decoding.
     #[cfg(target_endian = "little")]
     pub fn as_bf16(self) -> Option<&'a [bf16]> {
         match self.storage {
@@ -107,6 +150,7 @@ impl<'a> Matrix<'a> {
         }
     }
 
+    /// Borrows a nonempty, in-bounds range of rows without decoding them.
     pub fn slice_rows(self, range: impl RangeBounds<usize>) -> Result<Self> {
         Ok(self.rows_in(checked_range(range, self.rows)?))
     }
@@ -125,6 +169,14 @@ impl<'a> Matrix<'a> {
         }
     }
 
+    /// Decodes all rows into a newly allocated two-dimensional tensor.
+    pub fn decode(self) -> Result<TensorBuf> {
+        let mut out = TensorBuf::zeros(self.dims())?;
+        self.copy_to(out.as_mut_slice())?;
+        Ok(out)
+    }
+
+    /// Decodes all rows into exactly `rows * cols` row-major values.
     pub fn copy_to(self, dst: &mut [f32]) -> Result<()> {
         check_len(dst.len(), self.rows * self.cols)?;
         match self.storage {
@@ -141,10 +193,15 @@ impl<'a> Matrix<'a> {
         Ok(())
     }
 
+    /// Decodes one in-bounds row into exactly [`Self::cols`] values.
     pub fn copy_row_to(self, index: usize, dst: &mut [f32]) -> Result<()> {
         self.slice_rows(index..=index)?.copy_to(dst)
     }
 
+    /// Looks up embedding rows in index order, including repeated indices.
+    ///
+    /// All indices and the exact destination length `indices.len() * cols`
+    /// are checked before writing anything.
     pub fn gather(self, indices: &[usize], dst: &mut [f32]) -> Result<()> {
         check_len(dst.len(), product(indices.len(), self.cols)?)?;
         if indices.iter().any(|&i| i >= self.rows) {
@@ -154,6 +211,18 @@ impl<'a> Matrix<'a> {
             self.copy_row_to(i, row)?;
         }
         Ok(())
+    }
+}
+
+impl<'a> TryFrom<Tensor<'a>> for Matrix<'a> {
+    type Error = Error;
+
+    /// Borrows the values of a contiguous rank-two tensor.
+    fn try_from(tensor: Tensor<'a>) -> Result<Self> {
+        let &[rows, cols] = tensor.dims() else {
+            return Err(Error::Shape);
+        };
+        Self::new(tensor.as_slice()?, [rows, cols])
     }
 }
 
@@ -167,6 +236,19 @@ impl fmt::Debug for Matrix<'_> {
     }
 }
 
+/// Owned, encoded weights for repeated inference.
+///
+/// Packing allocates once. Pass `&weights` directly to [`crate::Linear::new`]
+/// or [`crate::Graph::linear`] to borrow the encoded rows.
+///
+/// ```
+/// use paperhako::{DType, Linear, PackedMatrix};
+///
+/// let weights = PackedMatrix::from_rows(&[[1., 2.], [-1., 0.]], DType::F16)?;
+/// let layer = Linear::new(&weights);
+/// assert_eq!(layer.forward(&[2., 3.])?, [8., -2.]);
+/// # Ok::<(), paperhako::Error>(())
+/// ```
 pub struct PackedMatrix {
     bytes: Vec<u8>,
     dtype: DType,
@@ -175,9 +257,15 @@ pub struct PackedMatrix {
 }
 
 impl PackedMatrix {
-    pub fn new(data: &[f32], rows: usize, cols: usize, dtype: DType) -> Result<Self> {
+    /// Encodes a row-major `[rows, cols]` matrix, padding partial blocks per row.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid shape or length, an allocation failure, or a
+    /// value that [`DType::encode_into`] cannot quantize.
+    pub fn new(data: &[f32], [rows, cols]: [usize; 2], dtype: DType) -> Result<Self> {
         check_len(data.len(), product(rows, cols)?)?;
-        let mut bytes = filled(0, dtype.byte_len(rows, cols)?)?;
+        let mut bytes = filled(0, dtype.byte_len([rows, cols])?)?;
         dtype.encode_into(data, cols, &mut bytes)?;
         Ok(Self {
             bytes,
@@ -187,12 +275,30 @@ impl PackedMatrix {
         })
     }
 
+    /// Packs fixed-width rows, inferring the dimensions for [`Self::new`].
+    pub fn from_rows<const C: usize>(rows: &[[f32; C]], dtype: DType) -> Result<Self> {
+        Self::new(rows.as_flattened(), [rows.len(), C], dtype)
+    }
+
+    /// Dimensions before encoding, as `[rows, cols]`.
+    pub fn dims(&self) -> [usize; 2] {
+        [self.rows, self.cols]
+    }
+
+    /// Encoding used by [`Self::as_bytes`].
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    /// Encoded little-endian bytes, including block padding.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
+    /// Borrows the packed storage without decoding it.
     pub fn as_matrix(&self) -> Matrix<'_> {
-        Matrix::from_bytes(&self.bytes, self.dtype, self.rows, self.cols).unwrap()
+        Matrix::from_bytes(&self.bytes, self.dims(), self.dtype)
+            .expect("packing validated the dimensions and encoded length")
     }
 }
 

@@ -9,6 +9,9 @@ readme = "README.md"
 keywords = ["inference", "machine-learning", "neural-network", "gguf", "wasm"]
 categories = ["science", "wasm"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 arrayvec = { version = "0.7", default-features = false }
 half = { version = "2.7", default-features = false }

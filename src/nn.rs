@@ -1,4 +1,13 @@
-use crate::error::check_len;
+//! Neural network layers for batched and streaming inference.
+//!
+//! [`Linear`], [`Activation`] and [`Norm`] operate on flat slices.
+//! [`Conv1d`], [`Conv2d`] and [`Pool2d`] take channels-last tensor views.
+//! For token-by-token inference use [`KvCache::step`] or [`Recurrent::step`].
+//!
+//! `forward` allocates its result. Use `forward_into` with reusable buffers
+//! or `apply` for operations that support in-place updates.
+
+use crate::error::{check_len, zeros};
 use crate::{Error, Result, kernels, ops::sigmoid};
 use core::fmt;
 
@@ -7,19 +16,28 @@ pub use crate::conv::{CausalConv1d, Conv, Conv1d, Conv2d, Pool2d, Window};
 pub use crate::linear::{Linear, QuantMode};
 pub use crate::recurrent::Recurrent;
 
+/// Pointwise activation, also usable with [`Linear::with_activation`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Activation {
+    /// Leave the input unchanged.
     #[default]
     Identity,
+    /// Rectified linear unit, `max(x, 0)`.
     Relu,
+    /// Rectifier with the given slope for negative inputs.
     LeakyRelu(f32),
+    /// Logistic sigmoid.
     Sigmoid,
+    /// Hyperbolic tangent.
     Tanh,
+    /// Sigmoid linear unit, `x * sigmoid(x)`.
     Silu,
+    /// Gaussian error linear unit using the tanh approximation.
     Gelu,
 }
 
 impl Activation {
+    /// Evaluates the activation on a single value.
     #[inline]
     pub fn eval(self, x: f32) -> f32 {
         match self {
@@ -39,6 +57,7 @@ impl Activation {
         }
     }
 
+    /// Replaces every element in place.
     pub fn apply(self, data: &mut [f32]) {
         if self != Self::Identity {
             for x in data {
@@ -47,7 +66,15 @@ impl Activation {
         }
     }
 
-    pub fn forward(self, input: &[f32], output: &mut [f32]) -> Result<()> {
+    /// Returns the activated values in a new vector.
+    pub fn forward(self, input: &[f32]) -> Result<Vec<f32>> {
+        let mut out = zeros(input.len())?;
+        self.forward_into(input, &mut out)?;
+        Ok(out)
+    }
+
+    /// Writes activated values to an output of exactly the same length.
+    pub fn forward_into(self, input: &[f32], output: &mut [f32]) -> Result<()> {
         check_len(output.len(), input.len())?;
         for (&x, y) in input.iter().zip(output) {
             *y = self.eval(x);
@@ -56,6 +83,19 @@ impl Activation {
     }
 }
 
+/// Layer normalization or RMS normalization across the innermost axis.
+///
+/// Each normalized row is multiplied by `weight`, then shifted by an
+/// optional bias. Both parameters have one value per feature.
+///
+/// ```
+/// use paperhako::nn::Norm;
+/// let norm = Norm::layer(&[1., 1.], 1e-5)?.with_bias(&[0., 2.])?;
+/// let mut x = [1., 1., 3., 3.];
+/// norm.apply(&mut x)?;
+/// assert_eq!(x, [0., 2., 0., 2.]);
+/// # Ok::<(), paperhako::Error>(())
+/// ```
 #[derive(Clone, Copy)]
 pub struct Norm<'a> {
     weight: &'a [f32],
@@ -76,6 +116,9 @@ impl fmt::Debug for Norm<'_> {
 }
 
 impl<'a> Norm<'a> {
+    /// Centers each row and divides by `sqrt(variance + epsilon)`.
+    ///
+    /// Requires nonempty weights and a finite positive epsilon.
     pub fn layer(weight: &'a [f32], epsilon: f32) -> Result<Self> {
         if weight.is_empty() {
             return Err(Error::Shape);
@@ -91,26 +134,42 @@ impl<'a> Norm<'a> {
         })
     }
 
+    /// Divides each row by `sqrt(mean(x²) + epsilon)` without centering.
+    ///
+    /// Requires nonempty weights and a finite positive epsilon.
     pub fn rms(weight: &'a [f32], epsilon: f32) -> Result<Self> {
         let mut norm = Self::layer(weight, epsilon)?;
         norm.center = false;
         Ok(norm)
     }
 
+    /// Sets the shift, requiring exactly one value per feature.
     pub fn with_bias(mut self, bias: &'a [f32]) -> Result<Self> {
         check_len(bias.len(), self.width())?;
         self.bias = Some(bias);
         Ok(self)
     }
 
+    /// Number of features per row.
     pub fn width(self) -> usize {
         self.weight.len()
     }
 
+    /// Normalizes in place, failing if the last row is incomplete.
     pub fn apply(self, data: &mut [f32]) -> Result<()> {
-        if !data.len().is_multiple_of(self.width()) {
-            return Err(Error::Shape);
-        }
+        self.check_rows(data)?;
+        self.normalize_rows(data);
+        Ok(())
+    }
+
+    fn check_rows(self, data: &[f32]) -> Result<()> {
+        data.len()
+            .is_multiple_of(self.width())
+            .then_some(())
+            .ok_or(Error::Shape)
+    }
+
+    fn normalize_rows(self, data: &mut [f32]) {
         let inv = 1.0 / self.width() as f32;
         for row in data.chunks_exact_mut(self.width()) {
             if self.center {
@@ -136,7 +195,6 @@ impl<'a> Norm<'a> {
                 }
             }
         }
-        Ok(())
     }
 
     fn normalize_wide(self, row: &mut [f32], mean: f64) {
@@ -155,12 +213,21 @@ impl<'a> Norm<'a> {
         }
     }
 
-    pub fn forward(self, input: &[f32], output: &mut [f32]) -> Result<()> {
+    /// Normalizes complete rows into a new vector.
+    pub fn forward(self, input: &[f32]) -> Result<Vec<f32>> {
+        self.check_rows(input)?;
+        let mut out = zeros(input.len())?;
+        out.copy_from_slice(input);
+        self.normalize_rows(&mut out);
+        Ok(out)
+    }
+
+    /// Normalizes complete rows into an output of exactly the same length.
+    pub fn forward_into(self, input: &[f32], output: &mut [f32]) -> Result<()> {
         check_len(output.len(), input.len())?;
-        if !input.len().is_multiple_of(self.width()) {
-            return Err(Error::Shape);
-        }
+        self.check_rows(input)?;
         output.copy_from_slice(input);
-        self.apply(output)
+        self.normalize_rows(output);
+        Ok(())
     }
 }
