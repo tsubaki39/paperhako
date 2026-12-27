@@ -1,0 +1,140 @@
+mod common;
+use common::{close, data};
+use paperhako::{
+    DType, Linear, Matrix, Result, Tensor, bf16, f16,
+    nn::{Attention, AttentionMask, Recurrent, Rope, RopeLayout},
+};
+
+#[test]
+fn causal_and_additive_attention_masks() -> Result<()> {
+    let attention = Attention::new(2, 1, 1)?;
+    let query = [0., 0., std::f32::consts::LN_2, 0.];
+    let keys = [0., 1., 2.];
+    let values = [1., 2., 6.];
+    let mut out = [0.; 4];
+    let mut scores = [0.; 3];
+    attention.forward(
+        &query,
+        &keys,
+        &values,
+        AttentionMask::Causal,
+        &mut out,
+        &mut scores,
+    )?;
+    close(&out, &[1.5, 1.5, 29. / 7., 3.], 1e-6);
+
+    let neg = f32::NEG_INFINITY;
+    let bias = [0., neg, 0., neg, neg, neg];
+    let mask = AttentionMask::Additive(Tensor::new(&bias, [2, 3])?);
+    attention.forward(&query, &keys, &values, mask, &mut out, &mut scores)?;
+    close(&out, &[3.5, 3.5, 0., 0.], 1e-6);
+    assert!(Attention::new(3, 2, 4).is_err());
+    Ok(())
+}
+
+#[test]
+fn grouped_kv_cache_matches_visible_window_after_wrap_and_rewind() -> Result<()> {
+    let attn = Attention::new(4, 2, 17)?;
+    let width = attn.kv_width();
+    let q = data(attn.query_width(), 5);
+    let keys = data(width * 4, 7);
+    let values = data(width * 4, 11);
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let round = |&x: &f32| match dtype {
+            DType::F16 => f16::from_f32(x).to_f32(),
+            DType::BF16 => bf16::from_f32(x).to_f32(),
+            _ => x,
+        };
+        let k: Vec<_> = keys.iter().map(round).collect();
+        let v: Vec<_> = values.iter().map(round).collect();
+        let mut cache = attn.cache_with_dtype(3, dtype)?;
+        let mut out = vec![0.; q.len()];
+        let mut expected = vec![0.; q.len()];
+        for (key, value) in keys.chunks_exact(width).zip(values.chunks_exact(width)) {
+            cache.step(&q, key, value, &mut out)?;
+        }
+        // Four pushes evict the oldest row. Rewind must not bring it back.
+        assert!(cache.rewind(4).is_err());
+        for end in [4, 3] {
+            if end == 3 {
+                cache.rewind(1)?;
+                cache.attend(&q, &mut out)?;
+            }
+            assert_eq!(cache.position(), end as u64);
+            let range = width..end * width;
+            attn.forward(
+                &q,
+                &k[range.clone()],
+                &v[range],
+                AttentionMask::None,
+                &mut expected,
+                &mut [0.; 3],
+            )?;
+            close(&out, &expected, 2e-6);
+        }
+        cache.reset();
+        assert!(cache.attend(&q, &mut out).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(not(miri))]
+#[test]
+fn parallel_attention_with_bounded_scratch() -> Result<()> {
+    let pool = paperhako::ThreadPool::new(3)?;
+    let attn = Attention::new(5, 1, 65)?;
+    let mut cache = attn.cache_with_dtype(171, DType::F16)?;
+    let width = attn.kv_width();
+    for row in data(173 * 2 * width, 39).chunks_exact(2 * width) {
+        let (k, v) = row.split_at(width);
+        cache.push(k, v)?;
+    }
+    let query = data(attn.query_width(), 91);
+    let mut expected = vec![0.; query.len()];
+    let mut out = vec![f32::NAN; query.len()];
+    let mut scores = vec![0.; cache.scratch_len(&pool)?];
+    cache.attend(&query, &mut expected)?;
+    assert!(
+        cache
+            .attend_with_pool(&query, &mut out, &mut scores[..170], &pool)
+            .is_err()
+    );
+    pool.install(|| cache.attend_with_pool(&query, &mut out, &mut scores, &pool))?;
+    assert_eq!(out, expected);
+    Ok(())
+}
+
+#[test]
+fn rope_layouts_and_position() -> Result<()> {
+    let a = Rope::new(4, 100., RopeLayout::Interleaved)?;
+    let b = Rope::new(4, 100., RopeLayout::SplitHalf)?;
+    let mut x = [1., 0., 0., 1., 1., 0., 0., 1.];
+    let mut y = [1., 0., 0., 1.];
+    a.apply(3, &mut x)?;
+    b.apply(3, &mut y)?;
+    let expected = [3.0_f32.cos(), 3.0_f32.sin(), -0.3_f32.sin(), 0.3_f32.cos()];
+    close(&x[..4], &expected, 1e-6);
+    close(&x[4..], &expected, 1e-6);
+    close(&y, &[x[0], x[2], x[1], x[3]], 1e-6);
+    assert!(Rope::new(7, 10000., RopeLayout::SplitHalf).is_err());
+    assert!(a.apply(0, &mut x[..3]).is_err());
+    Ok(())
+}
+
+#[test]
+fn gru_reset_after_bias_and_lstm_gates() -> Result<()> {
+    let xw = Linear::new(Matrix::new(&[0., 0., 1.], 3, 1)?).with_bias(&[0., 0., 0.3])?;
+    let hw = Linear::new(Matrix::new(&[0., 0., 2.], 3, 1)?).with_bias(&[0., 0., -0.2])?;
+    let mut gru = Recurrent::gru(xw, hw)?;
+    gru.state_mut()[0] = 0.2;
+    let expected = 0.1 + 0.5 * (0.7_f32 + 0.3 + 0.5 * (2. * 0.2 - 0.2)).tanh();
+    close(gru.step(&[0.7])?, &[expected], 1e-6);
+    let xw = Matrix::new(&[0., 0., 1., 0.], 4, 1)?;
+    let hw = Matrix::new(&[0.; 4], 4, 1)?;
+    let mut lstm = Recurrent::lstm(xw, hw)?;
+    lstm.state_mut()[1] = 0.3;
+    let cell = 0.15 + 0.5 * 1.0_f32.tanh();
+    close(lstm.step(&[1.])?, &[0.5 * cell.tanh()], 1e-6);
+    close(lstm.state(), &[0.5 * cell.tanh(), cell], 1e-6);
+    Ok(())
+}

@@ -1,0 +1,459 @@
+use crate::error::{check_len, product, zeros};
+use crate::{Error, Linear, Result, Shape, Tensor};
+use core::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window<const D: usize> {
+    pub kernel: [usize; D],
+    pub stride: [usize; D],
+    pub dilation: [usize; D],
+    // Per axis, [before, after].
+    pub padding: [[usize; 2]; D],
+}
+
+impl<const D: usize> Window<D> {
+    pub const fn new(kernel: [usize; D]) -> Self {
+        Self {
+            kernel,
+            stride: [1; D],
+            dilation: [1; D],
+            padding: [[0; 2]; D],
+        }
+    }
+
+    fn span(self, axis: usize) -> Result<usize> {
+        let k = self.kernel[axis];
+        if k == 0 || self.stride[axis] == 0 || self.dilation[axis] == 0 {
+            return Err(Error::Invalid(
+                "kernel, stride and dilation must be positive",
+            ));
+        }
+        product(k - 1, self.dilation[axis])?
+            .checked_add(1)
+            .ok_or(Error::Overflow)
+    }
+
+    fn output_dim(self, input: usize, axis: usize) -> Result<usize> {
+        let [before, after] = self.padding[axis];
+        let total = input
+            .checked_add(before)
+            .and_then(|n| n.checked_add(after))
+            .ok_or(Error::Overflow)?;
+        let range = total.checked_sub(self.span(axis)?).ok_or(Error::Shape)?;
+        Ok(range / self.stride[axis] + 1)
+    }
+
+    fn expand(self) -> Result<Window<2>> {
+        if D != 1 && D != 2 {
+            return Err(Error::Shape);
+        }
+        let mut w = Window::new([1, 1]);
+        for d in 0..D {
+            self.span(d)?;
+            let j = 2 - D + d;
+            w.kernel[j] = self.kernel[d];
+            w.stride[j] = self.stride[d];
+            w.dilation[j] = self.dilation[d];
+            w.padding[j] = self.padding[d];
+        }
+        Ok(w)
+    }
+}
+
+impl Window<1> {
+    pub fn causal(mut self) -> Result<Self> {
+        self.padding[0] = [self.span(0)? - 1, 0];
+        Ok(self)
+    }
+}
+
+impl Window<2> {
+    fn coord(self, axis: usize, out: usize, tap: usize) -> usize {
+        // Negative positions wrap to a value outside the input. Shape
+        // validation bounds the sum before subtracting the leading padding.
+        (out * self.stride[axis] + tap * self.dilation[axis]).wrapping_sub(self.padding[axis][0])
+    }
+
+    fn output_shape<const D: usize>(self, input: Shape, channels: usize) -> Result<Shape> {
+        if input.rank() != D + 1 && input.rank() != D + 2 {
+            return Err(Error::Shape);
+        }
+        let mut dims = [1; 4];
+        let start = 4 - input.rank();
+        dims[start..].copy_from_slice(input.dims());
+        for axis in 2 - D..2 {
+            dims[axis + 1] = self.output_dim(dims[axis + 1], axis)?;
+        }
+        dims[3] = channels;
+        Shape::new(&dims[start..])
+    }
+}
+
+pub type Conv1d<'a> = Conv<'a, 1>;
+pub type Conv2d<'a> = Conv<'a, 2>;
+
+// Channels last. Each projection row flattens [kernel..., input_channels/group].
+#[derive(Clone, Copy, Debug)]
+pub struct Conv<'a, const D: usize> {
+    layer: Linear<'a>,
+    window: Window<2>,
+    groups: usize,
+    input_channels: usize,
+}
+
+impl<'a, const D: usize> Conv<'a, D> {
+    pub fn new(layer: impl Into<Linear<'a>>, window: Window<D>) -> Result<Self> {
+        Self::grouped(layer, window, 1)
+    }
+
+    pub fn grouped(layer: impl Into<Linear<'a>>, window: Window<D>, groups: usize) -> Result<Self> {
+        let layer = layer.into();
+        let window = window.expand()?;
+        let taps = product(window.kernel[0], window.kernel[1])?;
+        if groups == 0
+            || !layer.output_size().is_multiple_of(groups)
+            || !layer.input_size().is_multiple_of(taps)
+        {
+            return Err(Error::Shape);
+        }
+        let input_channels = product(layer.input_size() / taps, groups)?;
+        Ok(Self {
+            layer,
+            window,
+            groups,
+            input_channels,
+        })
+    }
+
+    pub fn input_channels(self) -> usize {
+        self.input_channels
+    }
+
+    pub fn output_channels(self) -> usize {
+        self.layer.output_size()
+    }
+
+    pub fn output_shape(self, input: Shape) -> Result<Shape> {
+        check_len(input.row_len(), self.input_channels)?;
+        self.window.output_shape::<D>(input, self.output_channels())
+    }
+
+    fn pointwise(self) -> bool {
+        self.groups == 1
+            && self.window.kernel == [1, 1]
+            && self.window.stride == [1, 1]
+            && self.window.padding == [[0; 2]; 2]
+    }
+
+    fn depthwise_f32(self) -> bool {
+        self.groups == self.input_channels
+            && self.groups == self.output_channels()
+            && self.layer.weights().as_f32().is_some()
+    }
+
+    pub fn scratch_len(self) -> usize {
+        if self.pointwise() || self.depthwise_f32() {
+            0
+        } else {
+            self.layer.input_size()
+        }
+    }
+
+    pub fn forward(self, input: Tensor<'_>, out: &mut [f32], scratch: &mut [f32]) -> Result<Shape> {
+        let src_shape = input.shape();
+        let dst_shape = self.output_shape(src_shape)?;
+        check_len(out.len(), dst_shape.element_count())?;
+        let src = input.as_slice()?;
+        if self.pointwise() {
+            self.layer.forward(src, out)?;
+            return Ok(dst_shape);
+        }
+        if scratch.len() < self.scratch_len() {
+            return Err(Error::Length {
+                expected: self.scratch_len(),
+                actual: scratch.len(),
+            });
+        }
+        let (h, w, c) = hwc::<D>(src_shape);
+        let (oh, ow, n) = hwc::<D>(dst_shape);
+        for (image, result) in src
+            .chunks_exact(h * w * c)
+            .zip(out.chunks_exact_mut(oh * ow * n))
+        {
+            if self.depthwise_f32() {
+                self.depthwise(image, h, w, result, ow);
+                continue;
+            }
+            let features = self.layer.input_size();
+            let per_group = n / self.groups;
+            // A single patch suffices. More caller-provided scratch enables
+            // tiled im2col without ever materializing a complete image matrix.
+            let tile = if self.groups == 1 {
+                (scratch.len() / features).min(32)
+            } else {
+                1
+            };
+            let mut cursor = 0;
+            for chunk in result.chunks_mut(tile.min(oh * ow) * n) {
+                let count = chunk.len() / n;
+                let patches = &mut scratch[..count * features];
+                for group in 0..self.groups {
+                    for (i, patch) in patches.chunks_exact_mut(features).enumerate() {
+                        let pixel = cursor + i;
+                        self.gather_patch(image, [h, w], [pixel / ow, pixel % ow], group, patch);
+                    }
+                    if self.groups == 1 {
+                        self.layer.forward(patches, chunk)?;
+                    } else {
+                        let start = group * per_group;
+                        let layer = self.layer.slice_outputs(start..start + per_group)?;
+                        layer.forward_one(patches, &mut chunk[start..start + per_group])?;
+                    }
+                }
+                cursor += count;
+            }
+        }
+        Ok(dst_shape)
+    }
+
+    fn gather_patch(
+        self,
+        image: &[f32],
+        [h, w]: [usize; 2],
+        [y, x]: [usize; 2],
+        group: usize,
+        patch: &mut [f32],
+    ) {
+        let win = self.window;
+        let [kh, kw] = win.kernel;
+        let c = self.input_channels;
+        let count = c / self.groups;
+        let mut chunks = patch.chunks_exact_mut(count);
+        for dy in 0..kh {
+            let iy = win.coord(0, y, dy);
+            for dx in 0..kw {
+                let ix = win.coord(1, x, dx);
+                let dst = chunks.next().unwrap();
+                if iy < h && ix < w {
+                    let start = (iy * w + ix) * c + group * count;
+                    dst.copy_from_slice(&image[start..start + count]);
+                } else {
+                    dst.fill(0.0);
+                }
+            }
+        }
+    }
+
+    fn depthwise(self, image: &[f32], h: usize, w: usize, out: &mut [f32], ow: usize) {
+        let win = self.window;
+        let [kh, kw] = win.kernel;
+        let c = self.input_channels;
+        let weights = self.layer.weights().as_f32().unwrap();
+        out.fill(0.0);
+        // Pack a channel vector for each tap once, then scan entire rows.
+        // The innermost loop is contiguous for NHWC inputs and outputs.
+        const LANES: usize = 64;
+        let mut lanes = [0.0; LANES];
+        for dy in 0..kh {
+            for dx in 0..kw {
+                let pad = win.padding[1][0];
+                let tap = dx * win.dilation[1];
+                let sx = win.stride[1];
+                let begin = pad.saturating_sub(tap).div_ceil(sx);
+                let end = (w + pad).saturating_sub(tap).div_ceil(sx).min(ow);
+                if begin >= end {
+                    continue;
+                }
+                let ix = win.coord(1, begin, dx);
+                for first in (0..c).step_by(LANES) {
+                    let limit = (first + LANES).min(c);
+                    let filter = &mut lanes[..limit - first];
+                    for (j, v) in filter.iter_mut().enumerate() {
+                        *v = weights[(first + j) * kh * kw + dy * kw + dx];
+                    }
+                    for (y, row) in out.chunks_exact_mut(ow * c).enumerate() {
+                        let iy = win.coord(0, y, dy);
+                        if iy >= h {
+                            continue;
+                        }
+                        let start = (iy * w + ix) * c;
+                        let inputs = image[start..(iy + 1) * w * c].chunks_exact(c).step_by(sx);
+                        for (src, pixel) in inputs.zip(row[begin * c..end * c].chunks_exact_mut(c))
+                        {
+                            let src = &src[first..limit];
+                            let dst = &mut pixel[first..limit];
+                            for ((v, &x), &a) in dst.iter_mut().zip(src).zip(&*filter) {
+                                *v += x * a;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.layer.finish(out);
+    }
+}
+
+fn hwc<const D: usize>(shape: Shape) -> (usize, usize, usize) {
+    let dims = shape.dims();
+    let n = dims.len();
+    (
+        if D == 1 { 1 } else { dims[n - 3] },
+        dims[n - 2],
+        dims[n - 1],
+    )
+}
+
+impl<'a> Conv1d<'a> {
+    pub fn stream(self) -> Result<CausalConv1d<'a>> {
+        let span = self.window.span(1)?;
+        if self.window.padding[1] != [span - 1, 0] {
+            return Err(Error::Invalid("streaming requires a causal window"));
+        }
+        let history = product(span, self.input_channels)?;
+        let total = history
+            .checked_add(self.layer.input_size())
+            .ok_or(Error::Overflow)?;
+        Ok(CausalConv1d {
+            conv: self,
+            span,
+            next: 0,
+            skip: 0,
+            storage: zeros(total)?,
+        })
+    }
+}
+
+pub struct CausalConv1d<'a> {
+    conv: Conv1d<'a>,
+    span: usize,
+    next: usize,
+    skip: usize,
+    storage: Vec<f32>,
+}
+
+impl fmt::Debug for CausalConv1d<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CausalConv1d")
+            .field("conv", &self.conv)
+            .field("span", &self.span)
+            .field("skip", &self.skip)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CausalConv1d<'_> {
+    pub fn reset(&mut self) {
+        self.next = 0;
+        self.skip = 0;
+        self.storage.fill(0.0);
+    }
+
+    pub fn output_frames(&self, input_frames: usize) -> usize {
+        input_frames
+            .saturating_sub(self.skip)
+            .div_ceil(self.conv.window.stride[1])
+    }
+
+    pub fn push(&mut self, input: &[f32], out: &mut [f32]) -> Result<usize> {
+        let conv = self.conv;
+        let c = conv.input_channels;
+        if !input.len().is_multiple_of(c) {
+            return Err(Error::Shape);
+        }
+        let frames = self.output_frames(input.len() / c);
+        let expected = product(frames, conv.output_channels())?;
+        if out.len() < expected {
+            return Err(Error::Length {
+                expected,
+                actual: out.len(),
+            });
+        }
+        let (history, patch) = self.storage.split_at_mut(self.span * c);
+        let mut outputs = out[..expected].chunks_exact_mut(conv.output_channels());
+        let in_group = c / conv.groups;
+        let out_group = conv.output_channels() / conv.groups;
+        for frame in input.chunks_exact(c) {
+            let offset = self.next * c;
+            history[offset..offset + c].copy_from_slice(frame);
+            self.next = (self.next + 1) % self.span;
+            if self.skip > 0 {
+                self.skip -= 1;
+                continue;
+            }
+            self.skip = conv.window.stride[1] - 1;
+            let output = outputs.next().unwrap();
+            for (group, y) in output.chunks_exact_mut(out_group).enumerate() {
+                for (tap, dst) in patch.chunks_exact_mut(in_group).enumerate() {
+                    let time = (self.next + tap * conv.window.dilation[1]) % self.span;
+                    let start = time * c + group * in_group;
+                    dst.copy_from_slice(&history[start..start + in_group]);
+                }
+                conv.layer
+                    .slice_outputs(group * out_group..(group + 1) * out_group)?
+                    .forward_one(patch, y)?;
+            }
+        }
+        Ok(frames)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Pool2d {
+    Max,
+    Average,
+}
+
+impl Pool2d {
+    pub fn output_shape(self, input: Shape, window: Window<2>) -> Result<Shape> {
+        window.output_shape::<2>(input, input.row_len())
+    }
+
+    pub fn forward(self, input: Tensor<'_>, window: Window<2>, out: &mut [f32]) -> Result<Shape> {
+        let shape = self.output_shape(input.shape(), window)?;
+        check_len(out.len(), shape.element_count())?;
+        let (h, w, c) = hwc::<2>(input.shape());
+        let (oh, ow, _) = hwc::<2>(shape);
+        let init = match self {
+            Self::Max => f32::NEG_INFINITY,
+            Self::Average => 0.0,
+        };
+        for (image, result) in input
+            .as_slice()?
+            .chunks_exact(h * w * c)
+            .zip(out.chunks_exact_mut(oh * ow * c))
+        {
+            for (i, pixel) in result.chunks_exact_mut(c).enumerate() {
+                pixel.fill(init);
+                let mut count = 0usize;
+                for dy in 0..window.kernel[0] {
+                    let iy = window.coord(0, i / ow, dy);
+                    if iy >= h {
+                        continue;
+                    }
+                    for dx in 0..window.kernel[1] {
+                        let ix = window.coord(1, i % ow, dx);
+                        if ix >= w {
+                            continue;
+                        }
+                        let start = (iy * w + ix) * c;
+                        for (v, &src) in pixel.iter_mut().zip(&image[start..start + c]) {
+                            *v = match self {
+                                Self::Max => v.max(src),
+                                Self::Average => *v + src,
+                            };
+                        }
+                        count += 1;
+                    }
+                }
+                if self == Self::Average && count != 0 {
+                    let inv = 1.0 / count as f32;
+                    for v in pixel {
+                        *v *= inv;
+                    }
+                }
+            }
+        }
+        Ok(shape)
+    }
+}

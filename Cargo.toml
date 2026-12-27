@@ -1,0 +1,46 @@
+[package]
+name = "paperhako"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Lightweight pure-Rust CPU and WebAssembly inference for small neural networks"
+repository = "https://github.com/tsubaki39/paperhako"
+readme = "README.md"
+keywords = ["inference", "machine-learning", "neural-network", "gguf", "wasm"]
+categories = ["science", "wasm"]
+
+[dependencies]
+arrayvec = { version = "0.7", default-features = false }
+half = { version = "2.7", default-features = false }
+zerocopy = { version = "0.8", default-features = false }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+memmap2 = { version = "0.9.12", optional = true }
+
+[features]
+default = ["simd", "parallel"]
+simd = []
+mmap = ["dep:memmap2"]
+parallel = []
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.wasm]
+inherits = "release"
+opt-level = 3
+panic = "abort"
+strip = "symbols"
+lto = "fat"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[[example]]
+name = "web"
+crate-type = ["cdylib"]
+
+[[bench]]
+name = "inference"
+harness = false
