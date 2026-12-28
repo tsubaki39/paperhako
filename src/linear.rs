@@ -4,7 +4,7 @@ use crate::nn::Activation;
 #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
 use crate::schedule::{Team, Work};
 use crate::tensor::checked_range;
-use crate::{DType, Error, Matrix, PackedMatrix, Result, Shape, ThreadPool, kernels};
+use crate::{Error, Matrix, PackedMatrix, Result, Shape, ThreadPool, kernels};
 use core::ops::RangeBounds;
 
 #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
@@ -76,17 +76,9 @@ impl<'a> Linear<'a> {
     /// Accepts a floating-point row or column vector with one value per output.
     /// Other shapes and quantized biases are rejected.
     pub fn with_bias_matrix(mut self, bias: impl Into<Matrix<'a>>) -> Result<Self> {
-        let bias = bias.into();
-        if bias.dtype().is_quantized() || (bias.rows() != 1 && bias.cols() != 1) {
-            return Err(Error::Shape);
-        }
-        let n = self.output_size();
-        check_len(bias.rows() * bias.cols(), n)?;
-        // Store a column so channel slicing always applies to weights and bias alike.
-        self.bias = Some(match bias.storage {
-            Storage::F32(v) => Matrix::new(v, [n, 1])?,
-            Storage::Encoded(t, bytes) => Matrix::from_bytes(bytes, [n, 1], t)?,
-        });
+        let bias = bias.into().float_column()?;
+        check_len(bias.rows(), self.output_size())?;
+        self.bias = Some(bias);
         Ok(self)
     }
 
@@ -307,27 +299,7 @@ impl<'a> Linear<'a> {
     pub(crate) fn finish(self, output: &mut [f32]) {
         if let Some(bias) = self.bias {
             for row in output.chunks_exact_mut(self.output_size()) {
-                match bias.storage {
-                    Storage::F32(data) => {
-                        for (v, b) in row.iter_mut().zip(data) {
-                            *v += b;
-                        }
-                    }
-                    Storage::Encoded(DType::F32, bytes) => {
-                        for (v, b) in row.iter_mut().zip(bytes.as_chunks::<4>().0) {
-                            *v += f32::from_le_bytes(*b);
-                        }
-                    }
-                    Storage::Encoded(t, bytes) => {
-                        for (v, b) in row.iter_mut().zip(bytes.as_chunks::<2>().0) {
-                            *v += if t == DType::F16 {
-                                crate::quant::half(b)
-                            } else {
-                                crate::quant::bfloat(b)
-                            };
-                        }
-                    }
-                }
+                bias.storage.zip_floats(row, |x, b| x + b);
             }
         }
         self.activation.apply(output);
@@ -389,6 +361,7 @@ impl<'a> Linear<'a> {
         let tasks = team.len();
         let k = self.input_size();
         let n = self.output_size();
+        use crate::DType;
         use kernels::gemm::{ENCODED_MIN, MR, NR, TRANSPOSED_MIN};
 
         // A worker should use the same kernel and reduction order as

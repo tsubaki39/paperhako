@@ -16,6 +16,37 @@ pub(crate) enum Storage<'a> {
     Encoded(DType, &'a [u8]),
 }
 
+impl Storage<'_> {
+    // Apply a validated floating-point column to one activation row. Dispatch
+    // once per row so the native f32 loop can still be vectorized.
+    #[inline]
+    pub(crate) fn zip_floats(self, row: &mut [f32], f: impl Fn(f32, f32) -> f32) {
+        match self {
+            Storage::F32(values) => {
+                for (x, &v) in row.iter_mut().zip(values) {
+                    *x = f(*x, v);
+                }
+            }
+            Storage::Encoded(DType::F32, bytes) => {
+                for (x, &v) in row.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                    *x = f(*x, f32::from_le_bytes(v));
+                }
+            }
+            Storage::Encoded(DType::F16, bytes) => {
+                for (x, v) in row.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                    *x = f(*x, crate::quant::half(v));
+                }
+            }
+            Storage::Encoded(DType::BF16, bytes) => {
+                for (x, v) in row.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                    *x = f(*x, crate::quant::bfloat(v));
+                }
+            }
+            _ => unreachable!("expected a floating-point vector"),
+        }
+    }
+}
+
 /// A borrowed row-major weight matrix, optionally encoded or quantized.
 ///
 /// The shape is always `[rows, cols]`. For a [`crate::Linear`] layer this
@@ -122,6 +153,19 @@ impl<'a> Matrix<'a> {
     /// Bytes occupied by all rows, including block padding.
     pub fn byte_len(self) -> usize {
         self.rows * self.row_bytes
+    }
+
+    // Keep affine parameters in column form so that channel slicing is a row slice.
+    pub(crate) fn float_column(self) -> Result<Self> {
+        if self.dtype().is_quantized() || (self.rows != 1 && self.cols != 1) {
+            return Err(Error::Shape);
+        }
+        Ok(Self {
+            storage: self.storage,
+            rows: self.rows * self.cols,
+            cols: 1,
+            row_bytes: self.dtype().block_bytes(),
+        })
     }
 
     /// Borrows native, aligned `f32` data if available without decoding.
@@ -257,6 +301,20 @@ pub struct PackedMatrix {
 }
 
 impl PackedMatrix {
+    /// Takes ownership of little-endian encoded rows without copying or re-encoding.
+    ///
+    /// The same shape and byte length checks as [`Matrix::from_bytes`] apply,
+    /// including padding in the final quantization block of each row.
+    pub fn from_bytes(bytes: Vec<u8>, [rows, cols]: [usize; 2], dtype: DType) -> Result<Self> {
+        Matrix::from_bytes(&bytes, [rows, cols], dtype)?;
+        Ok(Self {
+            bytes,
+            dtype,
+            rows,
+            cols,
+        })
+    }
+
     /// Encodes a row-major `[rows, cols]` matrix, padding partial blocks per row.
     ///
     /// # Errors

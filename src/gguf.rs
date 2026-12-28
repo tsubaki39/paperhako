@@ -20,11 +20,22 @@
 //! ```
 
 use crate::error::product;
-use crate::{DType, Error, Linear, Matrix, Result, Shape, Tensor, TensorBuf};
+use crate::{DType, Error, Linear, Matrix, PackedMatrix, Result, Shape, Tensor, TensorBuf};
 use core::fmt;
 use core::iter::FusedIterator;
+use core::ops::Range;
 
 /// One typed metadata value. Strings and arrays borrow the model bytes.
+///
+/// Integer accessors accept any integer variant that fits the requested type.
+/// Other kinds, negative values for unsigned types, and overflow return `None`.
+///
+/// ```
+/// use paperhako::gguf::Value;
+/// let width = Some(Value::U32(512));
+/// assert_eq!(width.and_then(Value::as_usize), Some(512));
+/// assert_eq!(Value::I64(-1).as_usize(), None);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Value<'a> {
     /// Unsigned 8-bit integer.
@@ -53,6 +64,88 @@ pub enum Value<'a> {
     I64(i64),
     /// Double-precision number.
     F64(f64),
+}
+
+impl<'a> Value<'a> {
+    fn integer(self) -> Option<i128> {
+        Some(match self {
+            Self::U8(n) => n.into(),
+            Self::I8(n) => n.into(),
+            Self::U16(n) => n.into(),
+            Self::I16(n) => n.into(),
+            Self::U32(n) => n.into(),
+            Self::I32(n) => n.into(),
+            Self::U64(n) => n.into(),
+            Self::I64(n) => n.into(),
+            _ => return None,
+        })
+    }
+
+    /// Returns an integer that fits in `u32`.
+    pub fn as_u32(self) -> Option<u32> {
+        self.integer()?.try_into().ok()
+    }
+
+    /// Returns an integer that fits in `i32`.
+    pub fn as_i32(self) -> Option<i32> {
+        self.integer()?.try_into().ok()
+    }
+
+    /// Returns a nonnegative integer.
+    pub fn as_u64(self) -> Option<u64> {
+        self.integer()?.try_into().ok()
+    }
+
+    /// Returns an integer that fits in `i64`.
+    pub fn as_i64(self) -> Option<i64> {
+        self.integer()?.try_into().ok()
+    }
+
+    /// Returns an integer that fits in `usize` on the current target.
+    pub fn as_usize(self) -> Option<usize> {
+        self.integer()?.try_into().ok()
+    }
+
+    /// Returns a single-precision value without narrowing a double.
+    pub fn as_f32(self) -> Option<f32> {
+        match self {
+            Self::F32(x) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// Returns a single- or double-precision floating-point value as `f64`.
+    pub fn as_f64(self) -> Option<f64> {
+        match self {
+            Self::F32(x) => Some(x.into()),
+            Self::F64(x) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// Returns the flag for a boolean value.
+    pub fn as_bool(self) -> Option<bool> {
+        match self {
+            Self::Bool(flag) => Some(flag),
+            _ => None,
+        }
+    }
+
+    /// Borrows a string directly from the original model bytes.
+    pub fn as_str(self) -> Option<&'a str> {
+        match self {
+            Self::String(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Returns a borrowed array with lazy element decoding.
+    pub fn as_array(self) -> Option<Array<'a>> {
+        match self {
+            Self::Array(array) => Some(array),
+            _ => None,
+        }
+    }
 }
 
 /// A borrowed metadata array whose elements are decoded during iteration.
@@ -167,18 +260,52 @@ impl<'a> Weight<'a> {
         self.data
     }
 
+    /// Range of the encoded payload in the slice passed to [`Gguf::parse`].
+    ///
+    /// Excludes alignment padding. Store this range and the matrix dimensions
+    /// and format alongside owned bytes to recreate a view later.
+    ///
+    /// ```no_run
+    /// use paperhako::{Gguf, Matrix};
+    /// # fn example(bytes: std::sync::Arc<[u8]>) -> paperhako::Result<()> {
+    /// let (range, dims, dtype) = {
+    ///     let model = Gguf::parse(&bytes)?;
+    ///     let w = model.weight("fc.weight")?;
+    ///     (w.byte_range(), w.as_matrix().dims(), w.dtype())
+    /// };
+    /// let matrix = Matrix::from_bytes(&bytes[range], dims, dtype)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn byte_range(self) -> Range<usize> {
+        self.offset..self.offset + self.data.len()
+    }
+
+    /// Copies the encoded bytes once into an owned [`PackedMatrix`].
+    ///
+    /// Uses the same flattened dimensions as [`Self::as_matrix`]. Quantized
+    /// blocks are preserved exactly. Returns an error if allocation fails.
+    pub fn to_packed(self) -> Result<PackedMatrix> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(self.data.len())
+            .map_err(|_| Error::Allocation)?;
+        bytes.extend_from_slice(self.data);
+        PackedMatrix::from_bytes(bytes, self.matrix_dims(), self.dtype)
+    }
+
+    fn matrix_dims(self) -> [usize; 2] {
+        let cols = self.shape.row_len();
+        [self.shape.element_count() / cols, cols]
+    }
+
     /// Borrows a matrix by flattening all axes except the last into rows.
     ///
     /// A vector becomes a single row and a scalar becomes a `[1, 1]` matrix.
     pub fn as_matrix(self) -> Matrix<'a> {
-        let cols = self.shape.row_len();
         // All row and byte lengths are validated by Gguf::parse.
-        Matrix::from_bytes(
-            self.data,
-            [self.shape.element_count() / cols, cols],
-            self.dtype,
-        )
-        .expect("GGUF parsing validated the shape and encoded length")
+        Matrix::from_bytes(self.data, self.matrix_dims(), self.dtype)
+            .expect("GGUF parsing validated the shape and encoded length")
     }
 
     /// Borrows native `f32` data when the format and alignment permit it.
@@ -347,6 +474,9 @@ impl<'a> Gguf<'a> {
                 w.data = bytes
                     .get(begin..end)
                     .ok_or(Error::Format("truncated tensor"))?;
+                // GGUF offsets are relative to the tensor data section.
+                // Expose the validated range relative to the entire input.
+                w.offset = begin;
             }
             sort_by_key(&mut weights, |w| w.name);
             if weights.windows(2).any(|p| p[0].name == p[1].name) {

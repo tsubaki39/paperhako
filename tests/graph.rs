@@ -1,6 +1,25 @@
 use paperhako::{Error, Graph, Result, Tensor, graph::Operation, nn::Activation, ops::BinaryOp};
 
 #[test]
+fn norm_uses_mixed_float_formats_in_a_compiled_graph() -> Result<()> {
+    use paperhako::{DType, PackedMatrix, nn::Norm};
+    let weight = PackedMatrix::from_rows(&[[1.5, -2.]], DType::F16)?;
+    let bias = PackedMatrix::from_rows(&[[0.25], [0.5]], DType::BF16)?;
+    let norm = Norm::rms_matrix(&weight, 1.)?.with_bias_matrix(&bias)?;
+    let mut graph = Graph::new();
+    let bad = graph.input([3])?;
+    assert!(graph.norm(bad, norm).is_err());
+    let input = graph.input([2, 2])?;
+    let output = graph.norm(input, norm)?;
+    let mut session = graph.compile(output)?.session()?;
+    // The second row has mean square 1, so its divisor is sqrt(2).
+    let scale = 2.0_f32.sqrt().recip();
+    let result = session.run_one(&[0., 0., 1., -1.])?;
+    assert_eq!(result, [0.25, 0.5, 1.5 * scale + 0.25, 2. * scale + 0.5]);
+    Ok(())
+}
+
+#[test]
 fn plan_prunes_unused_inputs_and_preserves_live_outputs() -> Result<()> {
     let mut g = Graph::new();
     let unused = g.input([16])?;

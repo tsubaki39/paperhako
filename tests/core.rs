@@ -68,6 +68,57 @@ fn stable_softmax_and_norms() -> Result<()> {
 }
 
 #[test]
+fn norm_reads_unaligned_float_vectors_and_preserves_wide_paths() -> Result<()> {
+    use zerocopy::IntoBytes;
+    let w = [1.25, -0.5];
+    let b = [0.25, 2.];
+    let input = [1., 3., 16_777_216., 16_777_218., f32::MAX, -f32::MAX];
+    let eps = 1e-7;
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let mut storage = [0_u32; 5];
+        let n = dtype.byte_len([1, 2])?;
+        let (weight, bias) = storage.as_mut_bytes()[1..1 + 2 * n].split_at_mut(n);
+        dtype.encode_into(&w, 2, weight)?;
+        dtype.encode_into(&b, 1, bias)?;
+        let weight = Matrix::from_bytes(weight, [1, 2], dtype)?;
+        let bias = Matrix::from_bytes(bias, [2, 1], dtype)?;
+        assert!(weight.as_f32().is_none());
+        for (norm, reference) in [
+            (Norm::layer_matrix(weight, eps)?, Norm::layer(&w, eps)?),
+            (Norm::rms_matrix(weight, eps)?, Norm::rms(&w, eps)?),
+        ] {
+            let norm = norm.with_bias_matrix(bias)?;
+            let expected = reference.with_bias(&b)?.forward(&input)?;
+            let mut result = [0.; 6];
+            norm.forward_into(&input, &mut result)?;
+            assert_eq!(result.as_slice(), expected);
+        }
+        let layer = Linear::from_rows(&[[0.], [0.]])?.with_bias_matrix(weight)?;
+        assert_eq!(layer.bias().unwrap().dims(), [2, 1]);
+        assert_eq!(layer.slice_outputs(1..)?.forward(&[1.])?, [w[1]]);
+    }
+    Ok(())
+}
+
+#[test]
+fn norm_matrix_checks_shape_format_and_epsilon() -> Result<()> {
+    let vector = PackedMatrix::from_rows(&[[1.], [2.]], DType::F16)?;
+    let quant = PackedMatrix::from_rows(&[[1., 2.]], DType::Q4_0)?;
+    let square = Matrix::from_rows(&[[1., 2.], [3., 4.]])?;
+    let norm = Norm::rms_matrix(&vector, 1e-5)?;
+    assert_eq!(norm.width(), 2);
+    for invalid in [square, quant.as_matrix()] {
+        assert_eq!(Norm::layer_matrix(invalid, 1e-5).unwrap_err(), Error::Shape);
+        assert_eq!(norm.with_bias_matrix(invalid).unwrap_err(), Error::Shape);
+    }
+    assert!(norm.with_bias_matrix(Matrix::from_rows(&[[1.]])?).is_err());
+    for eps in [0., -1., f32::NAN, f32::INFINITY] {
+        assert!(Norm::rms_matrix(&vector, eps).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn quantized_block_layout_and_signed_extremes() -> Result<()> {
     // Q4_0 packs lanes i and i + 16 in the same byte.
     let w: [f32; 32] = std::array::from_fn(|i| i.min(31 - i) as f32 - 8.);
@@ -200,6 +251,37 @@ fn parallel_projections_match_serial() -> Result<()> {
         )
     })?;
     assert_eq!(out, expected);
+    Ok(())
+}
+
+#[test]
+fn packed_matrix_takes_encoded_storage_and_checks_layout() -> Result<()> {
+    let dims = [2, 33];
+    let dtype = DType::Q4_0;
+    let bytes = vec![0x42; 72]; // Two padded blocks per row.
+    let ptr = bytes.as_ptr();
+    let packed = PackedMatrix::from_bytes(bytes, dims, dtype)?;
+    assert_eq!(packed.as_bytes().as_ptr(), ptr);
+    assert_eq!(packed.as_bytes(), [0x42; 72]);
+    assert_eq!(packed.as_matrix().dims(), dims);
+    assert_eq!(packed.dtype(), dtype);
+    for n in [71, 73] {
+        assert_eq!(
+            PackedMatrix::from_bytes(vec![0; n], dims, dtype).unwrap_err(),
+            Error::Length {
+                expected: 72,
+                actual: n
+            }
+        );
+    }
+    assert_eq!(
+        PackedMatrix::from_bytes(vec![], [0, 1], dtype).unwrap_err(),
+        Error::Shape
+    );
+    assert_eq!(
+        PackedMatrix::from_bytes(vec![], [usize::MAX, 2], DType::F32).unwrap_err(),
+        Error::Overflow
+    );
     Ok(())
 }
 

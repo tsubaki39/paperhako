@@ -401,8 +401,19 @@ impl<'a> Conv1d<'a> {
     /// Creates a zero-initialized stream for a [causal](Window::causal) window.
     ///
     /// Returns an error for noncausal padding or if history storage cannot
-    /// be sized or allocated.
+    /// be sized or allocated. Use [`Self::stream_state`] to keep the history
+    /// independently of the weights.
     pub fn stream(self) -> Result<CausalConv1d<'a>> {
+        Ok(CausalConv1d {
+            layer: self.layer,
+            state: self.stream_state()?,
+        })
+    }
+
+    /// Allocates zeroed history and scratch space without retaining the layer.
+    ///
+    /// Requires causal padding and enough memory for the history and one patch.
+    pub fn stream_state(self) -> Result<CausalConv1dState> {
         let span = self.window.span(1)?;
         if self.window.padding[1] != [span - 1, 0] {
             return Err(Error::Invalid("streaming requires a causal window"));
@@ -411,9 +422,11 @@ impl<'a> Conv1d<'a> {
         let total = history
             .checked_add(self.layer.input_size())
             .ok_or(Error::Overflow)?;
-        Ok(CausalConv1d {
-            conv: self,
-            span,
+        Ok(CausalConv1dState {
+            window: self.window,
+            groups: self.groups,
+            input_channels: self.input_channels,
+            output_channels: self.output_channels(),
             next: 0,
             skip: 0,
             storage: zeros(total)?,
@@ -437,25 +450,73 @@ impl<'a> Conv1d<'a> {
 /// assert_eq!(out, [1., 5.]);
 /// # Ok::<(), paperhako::Error>(())
 /// ```
+#[derive(Debug)]
 pub struct CausalConv1d<'a> {
-    conv: Conv1d<'a>,
-    span: usize,
+    layer: Linear<'a>,
+    state: CausalConv1dState,
+}
+
+impl CausalConv1d<'_> {
+    /// Clears history and restores the initial stride phase.
+    pub fn reset(&mut self) {
+        self.state.reset();
+    }
+
+    /// Predicts the number of output frames for the next push at this phase.
+    pub fn output_frames(&self, input_frames: usize) -> usize {
+        self.state.output_frames(input_frames)
+    }
+
+    /// Consumes complete frames, returning the number of **frames** written.
+    ///
+    /// Fails before advancing if input ends mid-frame or the destination
+    /// contains fewer than `output_frames * output_channels` elements.
+    /// Any unused suffix of `out` is untouched.
+    pub fn push(&mut self, input: &[f32], out: &mut [f32]) -> Result<usize> {
+        self.state.push_layer(self.layer, input, out)
+    }
+}
+
+/// Causal convolution history and stride phase without borrowed weights.
+///
+/// Create with [`Conv1d::stream_state`]. Both the state and its weights may
+/// live in the same owning struct. Borrow the weights only for each push.
+///
+/// ```
+/// use paperhako::{DType, PackedMatrix, nn::{Conv1d, Window}};
+///
+/// let window = Window::new([2]).causal()?;
+/// let weights = PackedMatrix::from_rows(&[[1., 1.]], DType::F16)?;
+/// let state = Conv1d::new(&weights, window)?.stream_state()?;
+/// let (weights, mut state) = (weights, state);
+/// let mut out = [0.; 2];
+/// state.push(Conv1d::new(&weights, window)?, &[1., 2.], &mut out)?;
+/// assert_eq!(out, [1., 3.]);
+/// # Ok::<(), paperhako::Error>(())
+/// ```
+pub struct CausalConv1dState {
+    window: Window<2>,
+    groups: usize,
+    input_channels: usize,
+    output_channels: usize,
     next: usize,
     skip: usize,
     storage: Vec<f32>,
 }
 
-impl fmt::Debug for CausalConv1d<'_> {
+impl fmt::Debug for CausalConv1dState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CausalConv1d")
-            .field("conv", &self.conv)
-            .field("span", &self.span)
+        f.debug_struct("CausalConv1dState")
+            .field("window", &self.window)
+            .field("groups", &self.groups)
+            .field("input_channels", &self.input_channels)
+            .field("output_channels", &self.output_channels)
             .field("skip", &self.skip)
             .finish_non_exhaustive()
     }
 }
 
-impl CausalConv1d<'_> {
+impl CausalConv1dState {
     /// Clears history and restores the initial stride phase.
     pub fn reset(&mut self) {
         self.next = 0;
@@ -467,44 +528,56 @@ impl CausalConv1d<'_> {
     pub fn output_frames(&self, input_frames: usize) -> usize {
         input_frames
             .saturating_sub(self.skip)
-            .div_ceil(self.conv.window.stride[1])
+            .div_ceil(self.window.stride[1])
     }
 
     /// Consumes complete frames, returning the number of **frames** written.
     ///
-    /// Fails before advancing if input ends mid-frame or the destination
-    /// contains fewer than `output_frames * output_channels` elements.
+    /// The window, group count and channel counts must match the initial
+    /// convolution. All configuration and buffer checks precede any writes.
     /// Any unused suffix of `out` is untouched.
-    pub fn push(&mut self, input: &[f32], out: &mut [f32]) -> Result<usize> {
-        let conv = self.conv;
-        let c = conv.input_channels;
+    pub fn push(&mut self, conv: Conv1d<'_>, input: &[f32], out: &mut [f32]) -> Result<usize> {
+        if conv.window != self.window
+            || conv.groups != self.groups
+            || conv.input_channels != self.input_channels
+            || conv.output_channels() != self.output_channels
+        {
+            return Err(Error::Shape);
+        }
+        self.push_layer(conv.layer, input, out)
+    }
+
+    fn push_layer(&mut self, layer: Linear<'_>, input: &[f32], out: &mut [f32]) -> Result<usize> {
+        let c = self.input_channels;
         if !input.len().is_multiple_of(c) {
             return Err(Error::Shape);
         }
         let frames = self.output_frames(input.len() / c);
-        let expected = product(frames, conv.output_channels())?;
+        let expected = product(frames, self.output_channels)?;
         check_min_len(out.len(), expected)?;
-        let (history, patch) = self.storage.split_at_mut(self.span * c);
-        let mut outputs = out[..expected].chunks_exact_mut(conv.output_channels());
-        let in_group = c / conv.groups;
-        let out_group = conv.output_channels() / conv.groups;
+        // Causal padding was checked against the full span at construction.
+        let span = self.window.padding[1][0] + 1;
+        let (history, patch) = self.storage.split_at_mut(span * c);
+        let mut outputs = out[..expected].chunks_exact_mut(self.output_channels);
+        let in_group = c / self.groups;
+        let out_group = self.output_channels / self.groups;
         for frame in input.chunks_exact(c) {
             let offset = self.next * c;
             history[offset..offset + c].copy_from_slice(frame);
-            self.next = (self.next + 1) % self.span;
+            self.next = (self.next + 1) % span;
             if self.skip > 0 {
                 self.skip -= 1;
                 continue;
             }
-            self.skip = conv.window.stride[1] - 1;
+            self.skip = self.window.stride[1] - 1;
             let output = outputs.next().unwrap();
             for (group, y) in output.chunks_exact_mut(out_group).enumerate() {
                 for (tap, dst) in patch.chunks_exact_mut(in_group).enumerate() {
-                    let time = (self.next + tap * conv.window.dilation[1]) % self.span;
+                    let time = (self.next + tap * self.window.dilation[1]) % span;
                     let start = time * c + group * in_group;
                     dst.copy_from_slice(&history[start..start + in_group]);
                 }
-                conv.layer
+                layer
                     .slice_outputs(group * out_group..(group + 1) * out_group)?
                     .forward_one_into(patch, y)?;
             }

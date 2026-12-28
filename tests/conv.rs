@@ -59,6 +59,46 @@ fn causal_stream_keeps_stride_phase_across_chunks() -> Result<()> {
 }
 
 #[test]
+fn detached_stream_matches_grouped_convolution_and_rejects_config_changes() -> Result<()> {
+    let window = Window::new([2])
+        .with_stride([2])
+        .with_dilation([2])
+        .causal()?;
+    let w = PackedMatrix::from_rows(&[[1., 2.], [-1., 1.]], DType::F16)?;
+    let state = Conv1d::grouped(&w, window, 2)?.stream_state()?;
+    let (w, mut state) = (w, state);
+    let conv = Conv1d::grouped(&w, window, 2)?;
+    let x = [1., 2., 3., 4., 5., 6., 7., 8., 9., 10.];
+    let expected = conv.forward(Tensor::new(&x, [5, 2])?)?;
+    let mut out = [99.; 7];
+    assert_eq!(state.push(conv, &x[..2], &mut out)?, 1);
+    assert_eq!(state.output_frames(1), 0);
+    let before = out;
+    for invalid in [
+        Conv1d::grouped(&w, window.with_stride([1]), 2)?,
+        Conv1d::grouped(&w, window.with_dilation([1]).causal()?, 2)?,
+        Conv1d::grouped(&w, window.with_padding([[0, 0]]), 2)?,
+        Conv1d::new(Matrix::from_rows(&[[1.; 4]; 2])?, window)?,
+        Conv1d::grouped(Matrix::from_rows(&[[1.; 4]; 2])?, window, 2)?,
+        Conv1d::grouped(Matrix::from_rows(&[[1.; 2]; 4])?, window, 2)?,
+    ] {
+        assert!(state.push(invalid, &x[2..], &mut out).is_err());
+    }
+    assert!(state.push(conv, &x[1..], &mut out).is_err());
+    assert!(state.push(conv, &x[2..], &mut out[..3]).is_err());
+    assert_eq!(out, before);
+    assert_eq!(state.output_frames(1), 0);
+    assert_eq!(state.push(conv, &x[2..4], &mut [])?, 0);
+    assert_eq!(state.push(conv, &x[4..], &mut out[2..])?, 2);
+    assert_eq!(&out[..6], expected.as_slice());
+    assert_eq!(out[6], 99.);
+    state.reset();
+    assert_eq!(state.push(conv, &x, &mut out)?, 3);
+    assert_eq!(&out[..6], expected.as_slice());
+    Ok(())
+}
+
+#[test]
 fn pooling_and_pointwise() -> Result<()> {
     let x = Tensor::new(&[1., 2., 3., -1., 5., -2., 7., 0.], [2, 2, 2])?;
     let win = Window::new([2, 2]);

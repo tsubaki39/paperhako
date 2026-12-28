@@ -92,6 +92,35 @@ fn explicit_output_buffers_do_not_allocate() -> Result<()> {
 }
 
 #[test]
+fn owned_stream_and_matrix_norm_reuse_all_buffers() -> Result<()> {
+    use paperhako::nn::{Conv1d, Norm, RecurrentState, Window};
+
+    let w = PackedMatrix::from_rows(&[[1., 2.], [-0.5, 1.]], DType::F16)?;
+    let window = Window::new([2]).causal()?;
+    let mut history = Conv1d::new(&w, window)?.stream_state()?;
+    let scale = PackedMatrix::from_rows(&[[1., 0.5]], DType::BF16)?;
+    let bias = PackedMatrix::from_rows(&[[0.25], [1.]], DType::F16)?;
+    let x = PackedMatrix::from_rows(&[[1., 0.5]; 6], DType::F16)?;
+    let h = PackedMatrix::from_rows(&[[0.5, 0.]; 6], DType::BF16)?;
+    let mut cell = RecurrentState::gru(&x, &h)?;
+    let mut frames = [0.; 4];
+    let mut out = [0.; 4];
+
+    ALLOCATIONS.set(Some(0));
+    for _ in 0..8 {
+        history.push(Conv1d::new(&w, window)?, black_box(&[1., 2.]), &mut frames)?;
+        Norm::rms_matrix(&scale, 1e-5)?
+            .with_bias_matrix(&bias)?
+            .apply(&mut frames)?;
+        cell.forward_into(&x, &h, &frames, &mut out)?;
+        black_box(cell.step(&x, &h, &out[..2])?);
+    }
+    assert_eq!(ALLOCATIONS.replace(None), Some(0));
+    assert!(out.iter().all(|v| v.is_finite()));
+    Ok(())
+}
+
+#[test]
 fn malformed_batches_are_rejected_before_allocating_outputs() -> Result<()> {
     use paperhako::nn::{AttentionMask, Norm};
     use paperhako::{Error, Linear, Tensor};

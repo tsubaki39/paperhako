@@ -1,8 +1,8 @@
 mod common;
 use common::{close, data};
 use paperhako::{
-    DType, Linear, Matrix, Result, Tensor, bf16, f16,
-    nn::{Attention, AttentionMask, Recurrent, Rope, RopeLayout},
+    DType, Linear, Matrix, PackedMatrix, Result, Tensor, bf16, f16,
+    nn::{Activation, Attention, AttentionMask, Recurrent, RecurrentState, Rope, RopeLayout},
 };
 
 #[test]
@@ -136,6 +136,86 @@ fn gru_reset_after_bias_and_lstm_gates() -> Result<()> {
     let cell = 0.15 + 0.5 * 1.0_f32.tanh();
     close(lstm.step(&[1.])?, &[0.5 * cell.tanh()], 1e-6);
     close(lstm.state(), &[0.5 * cell.tanh(), cell], 1e-6);
+    Ok(())
+}
+
+#[test]
+fn detached_cells_match_bound_cells_across_weight_borrows() -> Result<()> {
+    let input = data(15, 13);
+    for (gates, lstm) in [(3, false), (4, true)] {
+        let x = PackedMatrix::new(&data(6 * gates, 51), [2 * gates, 3], DType::F16)?;
+        let h = PackedMatrix::new(&data(4 * gates, 52), [2 * gates, 2], DType::BF16)?;
+        let state = if lstm {
+            RecurrentState::lstm(&x, &h)?
+        } else {
+            RecurrentState::gru(&x, &h)?
+        };
+        // The weights and the state can move together into an owning model.
+        let (x, h, mut state) = (x, h, state);
+        assert_eq!((state.input_size(), state.hidden_size()), (3, 2));
+        state.hidden_mut()[1] = 0.75;
+        if lstm {
+            state.cell_mut().unwrap()[0] = 0.25;
+        } else {
+            assert!(state.cell().is_none());
+        }
+        let bias = data(2 * gates, 53);
+        let recurrent = Linear::new(&h).with_bias(&bias)?;
+        let mut bound = if lstm {
+            Recurrent::lstm(&x, recurrent)?
+        } else {
+            Recurrent::gru(&x, recurrent)?
+        };
+        let initial = state.state().to_vec();
+        bound.state_mut().copy_from_slice(&initial);
+        let expected = bound.forward(&input)?;
+
+        let first = {
+            let short_bias = bias.clone();
+            let layer = Linear::new(&h).with_bias(&short_bias)?;
+            state.step(&x, layer, &input[..3])?
+        };
+        close(first, &expected[..2], 1e-6);
+        let mut tail = [0.; 8];
+        state.forward_into(&x, recurrent, &input[3..], &mut tail)?;
+        close(&tail, &expected[2..], 1e-6);
+        close(state.state(), bound.state(), 1e-6);
+        state.reset();
+        assert!(state.state().iter().all(|&x| x == 0.));
+        state.state_mut().copy_from_slice(&initial);
+        close(&state.forward(&x, recurrent, &input)?, &expected, 1e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn detached_recurrent_checks_projections_before_advancing() -> Result<()> {
+    let x = Linear::from_rows(&[[0., 0.], [0., 0.], [1., 1.], [0., 0.]])?;
+    let h = Linear::from_rows(&[[0.]; 4])?;
+    let mut state = RecurrentState::lstm(x, h)?;
+    state.step(x, h, &[1., 2.])?;
+    let before = state.state().to_vec();
+    let mut out = [9.; 2];
+    for (bad_x, bad_h) in [
+        (h, h),
+        (x, x),
+        (x.slice_outputs(..3)?, h),
+        (x, h.slice_outputs(..3)?),
+        (x.with_activation(Activation::Relu), h),
+        (x, h.with_activation(Activation::Tanh)),
+    ] {
+        assert!(state.step(bad_x, bad_h, &[3., 4.]).is_err());
+        assert!(
+            state
+                .forward_into(bad_x, bad_h, &[3.; 4], &mut out)
+                .is_err()
+        );
+        assert!(state.forward(bad_x, bad_h, &[]).is_err());
+    }
+    assert!(state.step(x, h, &[3.]).is_err());
+    assert!(state.forward_into(x, h, &[3.; 4], &mut out[..1]).is_err());
+    assert_eq!(out, [9.; 2]);
+    assert_eq!(state.state(), before);
     Ok(())
 }
 

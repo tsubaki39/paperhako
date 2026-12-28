@@ -1,4 +1,4 @@
-use paperhako::{DType, Error, Gguf, PackedMatrix, Result, gguf::Value};
+use paperhako::{DType, Error, Gguf, Matrix, PackedMatrix, Result, gguf::Value};
 
 fn string(bytes: &mut Vec<u8>, text: &str) {
     bytes.extend((text.len() as u64).to_le_bytes());
@@ -70,7 +70,101 @@ fn unaligned_model_borrows_weights_and_bias() -> Result<()> {
     g.linear_with_bias("w", "b")?
         .forward_one_into(&[1.; 32], &mut out)?;
     assert_eq!(out, [-255.5, 129.]);
+    let bias = g.weight("b")?;
+    let norm = paperhako::nn::Norm::layer_matrix(bias, 1e-5)?.with_bias_matrix(bias)?;
+    assert_eq!(norm.forward(&[3., 3.])?, [0.5, 1.]);
     assert!(g.linear_with_bias("w", "missing").is_err());
+    Ok(())
+}
+
+#[test]
+fn ranges_rebuild_views_after_dropping_descriptors() -> Result<()> {
+    use std::sync::Arc;
+    let mut raw = vec![0];
+    raw.extend(model("b", 48));
+    let bytes: Arc<[u8]> = raw.into();
+    let file = &bytes[1..];
+    let (range, dims, dtype) = {
+        let model = Gguf::parse(file)?;
+        let w = model.weight("w")?;
+        let b = model.weight("b")?;
+        assert!(std::ptr::eq(&file[w.byte_range()], w.as_bytes()));
+        assert!(std::ptr::eq(&file[b.byte_range()], b.as_bytes()));
+        assert_eq!(w.byte_range().end + 12, b.byte_range().start);
+        assert_eq!(b.byte_range().end, file.len());
+        assert_eq!(b.to_packed()?.dims(), [1, 2]);
+        (w.byte_range(), w.as_matrix().dims(), w.dtype())
+    };
+    let matrix = Matrix::from_bytes(&bytes[1..][range], dims, dtype)?;
+    assert_eq!(matrix.dims(), [2, 32]);
+    assert_eq!(matrix.decode()?.as_slice()[32..], [4.; 32]);
+    Ok(())
+}
+
+#[test]
+fn owned_weights_flatten_higher_ranks_and_scalars_like_matrix_views() -> Result<()> {
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    bytes.extend(2u64.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    tensor(&mut bytes, "scalar", &[], 0, 0);
+    tensor(&mut bytes, "filter", &[3, 2, 2], 1, 32);
+    bytes.resize(bytes.len().next_multiple_of(32), 0);
+    bytes.extend(0.75f32.to_le_bytes());
+    bytes.extend([0; 28]);
+    let payload: [u8; 24] = std::array::from_fn(|i| i as u8);
+    bytes.extend(payload);
+    let g = Gguf::parse(&bytes)?;
+    let scalar = g.weight("scalar")?.to_packed()?;
+    let filter = g.weight("filter")?.to_packed()?;
+    drop(g);
+    drop(bytes);
+    assert_eq!(scalar.dims(), [1, 1]);
+    assert_eq!(scalar.as_matrix().decode()?.as_slice(), [0.75]);
+    assert_eq!(filter.dims(), [4, 3]);
+    assert_eq!(filter.dtype(), DType::F16);
+    assert_eq!(filter.as_bytes(), payload);
+    Ok(())
+}
+
+#[test]
+fn metadata_accessors_check_type_and_integer_range() -> Result<()> {
+    let bytes = model("b", 48);
+    let g = Gguf::parse(&bytes)?;
+    assert_eq!(
+        g.value("general.alignment").and_then(Value::as_usize),
+        Some(16)
+    );
+    let labels = g.value("labels").and_then(Value::as_array).unwrap();
+    drop(g);
+    assert_eq!(
+        labels
+            .into_iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>(),
+        ["猫", "犬"]
+    );
+    assert_eq!(Value::U8(1).as_bool(), None);
+    assert_eq!(Value::Bool(false).as_bool(), Some(false));
+    assert_eq!(Value::I8(-3).as_i32(), Some(-3));
+    assert_eq!(Value::U16(5).as_u64(), Some(5));
+    assert_eq!(Value::I16(-1).as_u32(), None);
+    assert_eq!(Value::I32(-1).as_usize(), None);
+    assert_eq!(Value::I64(i64::MIN).as_i64(), Some(i64::MIN));
+    assert_eq!(Value::U64(u64::MAX).as_i64(), None);
+    assert_eq!(
+        Value::U64(u64::MAX).as_usize(),
+        usize::try_from(u64::MAX).ok()
+    );
+    assert_eq!(Value::U64(1 << 32).as_u32(), None);
+    assert_eq!(Value::U64(42).as_u32(), Some(42));
+    assert_eq!(Value::F32(3.5).as_f32(), Some(3.5));
+    assert_eq!(Value::F32(3.5).as_f64(), Some(3.5));
+    assert_eq!(Value::F32(3.).as_usize(), None);
+    assert_eq!(Value::F64(3.5).as_f32(), None);
+    assert_eq!(Value::F64(3.5).as_f64(), Some(3.5));
+    assert_eq!(Value::String("42").as_u32(), None);
+    assert_eq!(Value::String("42").as_array(), None);
     Ok(())
 }
 
@@ -99,6 +193,11 @@ fn k_quants_match_reference() -> Result<()> {
             .zip([DType::Q4_K, DType::Q5_K, DType::Q6_K])
     {
         assert_eq!(w.dtype(), dtype);
+        let packed = w.to_packed()?;
+        assert_eq!(packed.dtype(), dtype);
+        assert_eq!(packed.dims(), w.as_matrix().dims());
+        assert_eq!(packed.as_bytes(), w.as_bytes());
+        assert_ne!(packed.as_bytes().as_ptr(), w.as_bytes().as_ptr());
         let mut row = [0.; 256];
         w.copy_to(&mut row)?;
         assert_eq!(row.map(f32::to_le_bytes).as_flattened(), bytes);

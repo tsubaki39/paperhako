@@ -3,18 +3,21 @@
 //! [`Linear`], [`Activation`] and [`Norm`] operate on flat slices.
 //! [`Conv1d`], [`Conv2d`] and [`Pool2d`] take channels-last tensor views.
 //! For token-by-token inference use [`KvCache::step`] or [`Recurrent::step`].
+//! [`CausalConv1dState`] and [`RecurrentState`] keep history and scratch
+//! buffers independently of their weights.
 //!
 //! `forward` allocates its result. Use `forward_into` with reusable buffers
 //! or `apply` for operations that support in-place updates.
 
 use crate::error::{check_len, zeros};
-use crate::{Error, Result, kernels, ops::sigmoid};
+use crate::matrix::Storage;
+use crate::{Error, Matrix, Result, kernels, ops::sigmoid};
 use core::fmt;
 
 pub use crate::attention::{Attention, AttentionMask, KvCache, Rope, RopeLayout};
-pub use crate::conv::{CausalConv1d, Conv, Conv1d, Conv2d, Pool2d, Window};
+pub use crate::conv::{CausalConv1d, CausalConv1dState, Conv, Conv1d, Conv2d, Pool2d, Window};
 pub use crate::linear::{Linear, QuantMode};
-pub use crate::recurrent::Recurrent;
+pub use crate::recurrent::{Recurrent, RecurrentState};
 
 /// Pointwise activation, also usable with [`Linear::with_activation`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -87,6 +90,8 @@ impl Activation {
 ///
 /// Each normalized row is multiplied by `weight`, then shifted by an
 /// optional bias. Both parameters have one value per feature.
+/// Use [`Self::layer_matrix`], [`Self::rms_matrix`] and [`Self::with_bias_matrix`]
+/// for floating-point vectors from a GGUF file.
 ///
 /// ```
 /// use paperhako::nn::Norm;
@@ -98,8 +103,9 @@ impl Activation {
 /// ```
 #[derive(Clone, Copy)]
 pub struct Norm<'a> {
-    weight: &'a [f32],
-    bias: Option<&'a [f32]>,
+    weight: Storage<'a>,
+    bias: Option<Storage<'a>>,
+    width: usize,
     epsilon: f32,
     center: bool,
 }
@@ -120,14 +126,22 @@ impl<'a> Norm<'a> {
     ///
     /// Requires nonempty weights and a finite positive epsilon.
     pub fn layer(weight: &'a [f32], epsilon: f32) -> Result<Self> {
-        if weight.is_empty() {
-            return Err(Error::Shape);
-        }
+        Self::layer_matrix(Matrix::new(weight, [weight.len(), 1])?, epsilon)
+    }
+
+    /// Layer normalization with a borrowed floating-point row or column vector.
+    ///
+    /// Accepts unaligned `F32`, `F16` and `BF16` weights, including a
+    /// [`crate::gguf::Weight`]. Requires a finite positive epsilon.
+    /// Weights are read directly during normalization without allocating.
+    pub fn layer_matrix(weight: impl Into<Matrix<'a>>, epsilon: f32) -> Result<Self> {
+        let weight = weight.into().float_column()?;
         if !(epsilon > 0.0 && epsilon.is_finite()) {
             return Err(Error::Invalid("epsilon must be positive and finite"));
         }
         Ok(Self {
-            weight,
+            weight: weight.storage,
+            width: weight.rows(),
             bias: None,
             epsilon,
             center: true,
@@ -138,7 +152,12 @@ impl<'a> Norm<'a> {
     ///
     /// Requires nonempty weights and a finite positive epsilon.
     pub fn rms(weight: &'a [f32], epsilon: f32) -> Result<Self> {
-        let mut norm = Self::layer(weight, epsilon)?;
+        Self::rms_matrix(Matrix::new(weight, [weight.len(), 1])?, epsilon)
+    }
+
+    /// RMS normalization with the same weight formats and checks as [`Self::layer_matrix`].
+    pub fn rms_matrix(weight: impl Into<Matrix<'a>>, epsilon: f32) -> Result<Self> {
+        let mut norm = Self::layer_matrix(weight, epsilon)?;
         norm.center = false;
         Ok(norm)
     }
@@ -146,13 +165,23 @@ impl<'a> Norm<'a> {
     /// Sets the shift, requiring exactly one value per feature.
     pub fn with_bias(mut self, bias: &'a [f32]) -> Result<Self> {
         check_len(bias.len(), self.width())?;
-        self.bias = Some(bias);
+        self.bias = Some(Storage::F32(bias));
+        Ok(self)
+    }
+
+    /// Borrows a floating-point row or column vector with one shift per feature.
+    ///
+    /// The bias may use a different floating-point format from the weight.
+    pub fn with_bias_matrix(mut self, bias: impl Into<Matrix<'a>>) -> Result<Self> {
+        let bias = bias.into().float_column()?;
+        check_len(bias.rows(), self.width())?;
+        self.bias = Some(bias.storage);
         Ok(self)
     }
 
     /// Number of features per row.
     pub fn width(self) -> usize {
-        self.weight.len()
+        self.width
     }
 
     /// Normalizes in place, failing if the last row is incomplete.
@@ -163,15 +192,15 @@ impl<'a> Norm<'a> {
     }
 
     fn check_rows(self, data: &[f32]) -> Result<()> {
-        data.len()
-            .is_multiple_of(self.width())
+        (data.len() == self.width || data.len().is_multiple_of(self.width))
             .then_some(())
             .ok_or(Error::Shape)
     }
 
-    fn normalize_rows(self, data: &mut [f32]) {
-        let inv = 1.0 / self.width() as f32;
-        for row in data.chunks_exact_mut(self.width()) {
+    fn normalize_rows(&self, data: &mut [f32]) {
+        let inv = 1.0 / self.width as f32;
+        // The public entry points have already checked that every row is complete.
+        for row in data.chunks_mut(self.width) {
             if self.center {
                 // The midpoint of adjacent f32 values need not fit in f32.
                 // Keep it and the centered differences at higher precision.
@@ -181,23 +210,16 @@ impl<'a> Norm<'a> {
                 let variance = kernels::dot(row, row) * inv + self.epsilon;
                 if variance.is_finite() {
                     let scale = variance.sqrt().recip();
-                    for (x, w) in row.iter_mut().zip(self.weight) {
-                        *x = *x * scale * w;
-                    }
+                    self.affine(row, |x| x * scale);
                 } else {
                     // Squaring finite activations can overflow a single-precision dot.
                     self.normalize_wide(row, 0.0);
                 }
             }
-            if let Some(bias) = self.bias {
-                for (x, b) in row.iter_mut().zip(bias) {
-                    *x += b;
-                }
-            }
         }
     }
 
-    fn normalize_wide(self, row: &mut [f32], mean: f64) {
+    fn normalize_wide(&self, row: &mut [f32], mean: f64) {
         let sum = row
             .iter()
             .map(|&v| {
@@ -208,8 +230,21 @@ impl<'a> Norm<'a> {
         let scale = (sum / row.len() as f64 + f64::from(self.epsilon))
             .sqrt()
             .recip();
-        for (v, &weight) in row.iter_mut().zip(self.weight) {
-            *v = ((f64::from(*v) - mean) * scale) as f32 * weight;
+        self.affine(row, |x| ((f64::from(x) - mean) * scale) as f32);
+    }
+
+    #[inline]
+    fn affine(&self, row: &mut [f32], normalize: impl Fn(f32) -> f32) {
+        // Fuse the shift into the native f32 loop to avoid a second pass.
+        if let (Storage::F32(weight), Some(Storage::F32(bias))) = (self.weight, self.bias) {
+            for ((x, &w), &b) in row.iter_mut().zip(weight).zip(bias) {
+                *x = normalize(*x) * w + b;
+            }
+        } else {
+            self.weight.zip_floats(row, |x, w| normalize(x) * w);
+            if let Some(bias) = self.bias {
+                bias.zip_floats(row, |x, b| x + b);
+            }
         }
     }
 
