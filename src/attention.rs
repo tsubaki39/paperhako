@@ -13,7 +13,8 @@ pub enum AttentionMask<'a> {
     /// position and all earlier positions.
     Causal,
     /// Add a bias broadcastable to `[query_heads, queries, keys]` before
-    /// softmax. Use `f32::NEG_INFINITY` to mask an entry.
+    /// softmax. Use `f32::NEG_INFINITY` to exclude a key and its value,
+    /// even if the score overflows or the value is non-finite.
     Additive(Tensor<'a>),
 }
 
@@ -156,6 +157,9 @@ impl Attention {
 
     /// Computes attention, allocating scores and a result shaped like `query`.
     ///
+    /// An empty query returns an empty output. Additive masks are still
+    /// checked for broadcast compatibility with a single query row.
+    ///
     /// # Errors
     ///
     /// Query rows must have [`Self::query_width`] elements. Keys and values
@@ -170,6 +174,9 @@ impl Attention {
         mask: AttentionMask<'_>,
     ) -> Result<Vec<f32>> {
         let mask = self.validate(query, keys, values, mask)?;
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut out = zeros(query.len())?;
         let mut scores = zeros(keys.len() / self.kv_width())?;
         self.compute(query, keys, values, mask, &mut out, &mut scores);
@@ -220,7 +227,7 @@ impl Attention {
             AttentionMask::Causal if nq > nk => Err(Error::Shape),
             AttentionMask::Additive(t) => Ok(AttentionMask::Additive(t.broadcast_to([
                 self.query_heads,
-                nq,
+                nq.max(1),
                 nk,
             ])?)),
             _ => Ok(mask),
@@ -269,18 +276,35 @@ impl Attention {
             .enumerate()
         {
             let start = head / group * dim;
-            for (score, k) in ctx.scores.iter_mut().zip(ctx.keys.chunks_exact(width)) {
-                *score = kernels::dot(q, &k[start..start + dim]) * self.scale;
-            }
-            if let Some((bias, index, count)) = ctx.bias {
-                let (row, stride) = bias.row(head * count + index);
-                for (i, s) in ctx.scores.iter_mut().enumerate() {
-                    *s += row[i * stride];
+            let bias = ctx
+                .bias
+                .map(|(t, index, count)| t.row(head * count + index));
+            let scaled_dot = |k: &[f32]| kernels::dot(q, &k[start..start + dim]) * self.scale;
+            let pairs = ctx.scores.iter_mut().zip(ctx.keys.chunks_exact(width));
+            if let Some((row, stride)) = bias {
+                for (i, (score, k)) in pairs.enumerate() {
+                    let b = row[i * stride];
+                    *score = if b == f32::NEG_INFINITY {
+                        b
+                    } else {
+                        scaled_dot(k) + b
+                    };
+                }
+            } else {
+                for (score, k) in pairs {
+                    *score = scaled_dot(k);
                 }
             }
             ops::softmax_row(ctx.scores);
             y.fill(0.0);
-            for (&weight, v) in ctx.scores.iter().zip(ctx.values.chunks_exact(width)) {
+            let values = ctx.scores.iter().zip(ctx.values.chunks_exact(width));
+            for (i, (&weight, v)) in values.enumerate() {
+                // Multiplying a masked non-finite value by zero would produce NaN.
+                if weight == 0.0
+                    && bias.is_some_and(|(row, stride)| row[i * stride] == f32::NEG_INFINITY)
+                {
+                    continue;
+                }
                 for (dst, x) in y.iter_mut().zip(&v[start..start + dim]) {
                     *dst += weight * x;
                 }

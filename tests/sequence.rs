@@ -33,6 +33,62 @@ fn causal_and_additive_attention_masks() -> Result<()> {
 }
 
 #[test]
+fn additive_mask_excludes_overflowing_scores() -> Result<()> {
+    let attention = Attention::new(1, 1)?;
+    let query = [1e20];
+    let keys = [1e20, 0.];
+    let values = [17., 3.];
+    let mask = AttentionMask::Additive(Tensor::new(&[f32::NEG_INFINITY, 0.], [2])?);
+    assert_eq!(attention.forward(&query, &keys, &values, mask)?, [3.]);
+
+    let mut out = [0.];
+    let mut scores = [0.; 2];
+    attention.forward_into(&query, &keys, &values, mask, &mut out, &mut scores)?;
+    assert_eq!(out, [3.]);
+    assert_eq!(scores, [0., 1.]);
+
+    let all = AttentionMask::Additive(Tensor::new(&[f32::NEG_INFINITY], [])?);
+    assert_eq!(attention.forward(&query, &keys, &values, all)?, [0.]);
+    Ok(())
+}
+
+#[test]
+fn additive_mask_excludes_nonfinite_values() -> Result<()> {
+    let attention = Attention::new(1, 1)?;
+    let neg = f32::NEG_INFINITY;
+    // Both rows exclude the first value. The second row doubles the weight of the next key.
+    let bias = [neg, neg, 0., std::f32::consts::LN_2, 0., 0.];
+    let mask = AttentionMask::Additive(Tensor::new(&bias, [3, 2])?.transpose(0, 1)?);
+    for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let out = attention.forward(&[1., 1.], &[0.; 3], &[x, 3., 6.], mask)?;
+        close(&out, &[4.5, 4.], 1e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_queries_still_validate_attention_masks() -> Result<()> {
+    let attention = Attention::grouped(2, 1, 1)?;
+    let keys = [1., 0.];
+    let values = [2., 3.];
+    let bias = AttentionMask::Additive(Tensor::new(&[0.; 4], [2, 1, 2])?);
+    for mask in [AttentionMask::None, AttentionMask::Causal, bias] {
+        assert!(attention.forward(&[], &keys, &values, mask)?.is_empty());
+        let mut scores = [7.; 2];
+        attention.forward_into(&[], &keys, &values, mask, &mut [], &mut scores)?;
+        assert_eq!(scores, [7.; 2]);
+    }
+    for dims in [[3, 1, 1], [1, 3, 1], [1, 1, 3]] {
+        let bad = AttentionMask::Additive(Tensor::new(&[0.; 3], dims)?);
+        assert_eq!(
+            attention.forward(&[], &keys, &values, bad),
+            Err(paperhako::Error::Shape)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn grouped_kv_cache_matches_visible_window_after_wrap_and_rewind() -> Result<()> {
     let attn = Attention::grouped(4, 2, 17)?;
     let width = attn.kv_width();
